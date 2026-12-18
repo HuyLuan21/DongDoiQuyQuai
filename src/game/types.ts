@@ -304,6 +304,8 @@ export interface HudSnapshot {
   clearedLevels: number[];
   allowSwap: boolean;
   swapReady: boolean;
+  swapTargetName: string | null;
+  swapTargetColor: string | null;
   controlsInverted: boolean;
   onlineMode: boolean;
   roomCode: string | null;

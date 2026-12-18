@@ -1008,10 +1008,9 @@ export class GameEngine {
     const countChanged = snap.players.length !== this.players.length;
     const wasDying = this.dying;
     const restarted = wasDying && !snap.dying;
-    const hadSwap = snap.swapBeams.length > 0;
     const epochChanged = snap.posEpoch !== this.lastPosEpoch;
     const forceSnapSelf =
-      epochChanged || levelChanged || countChanged || restarted || snap.dying || hadSwap;
+      epochChanged || levelChanged || countChanged || restarted || snap.dying;
 
     if (
       levelChanged ||
@@ -1022,7 +1021,7 @@ export class GameEngine {
       this.playerNames = snap.players.map((p) => p.name);
       this.loadLevel(snap.levelIndex, levelChanged);
       this.snapshotBuffer = [];
-    } else if (epochChanged || restarted || snap.dying || hadSwap) {
+    } else if (epochChanged || restarted || snap.dying) {
       this.snapshotBuffer = [];
     }
 
@@ -1202,6 +1201,8 @@ export class GameEngine {
     input: NetInputState,
     jumpPressed: boolean,
     jumpReleased: boolean,
+    carrierPlatVx = 0,
+    carrierPlatVy = 0,
   ): void {
     const def = this.getCurrentLevelDef();
     const invertMult = def.invertControlsOnKey && this.key.collected ? -1 : 1;
@@ -1278,85 +1279,76 @@ export class GameEngine {
         }
       }
 
-      // 1. Direct moving platform rider carry (using server-synced platform velocity)
-      const directPlat = this.findMovingPlatformBeneath(p);
-      if (directPlat) {
-        p.x += directPlat.vx * step;
-        p.y += directPlat.vy * step;
-      }
-
-      // 2. Teammate-head totem carry (walks full stack down to any moving platform underneath!)
-      let carryCurr: PlayerState = p;
-      let visitedMask = 1 << p.id;
-      for (let hops = 0; hops < this.players.length; hops++) {
-        let base: PlayerState | null = null;
-        for (let i = 0; i < this.players.length; i++) {
-          const other = this.players[i];
-          if (
-            (visitedMask & (1 << other.id)) !== 0 ||
-            !other.alive ||
-            other.gravityDir !== carryCurr.gravityDir
-          ) {
-            continue;
-          }
-          const horizOverlap =
-            carryCurr.x + carryCurr.w > other.x + 2 && carryCurr.x < other.x + other.w - 2;
-          const distY =
-            carryCurr.gravityDir === 1
-              ? Math.abs(carryCurr.y + carryCurr.h - other.y)
-              : Math.abs(carryCurr.y - (other.y + other.h));
-          const tol = hops === 0 && (p.standingOnPlayer || p.grounded) ? 7.0 : 5.0;
-          const velOk =
-            carryCurr.gravityDir === 1
-              ? carryCurr.vy >= other.vy - 40
-              : carryCurr.vy <= other.vy + 40;
-          if (horizOverlap && distY <= tol && velOk) {
-            base = other;
-            break;
-          }
-        }
-        if (!base) break;
-        visitedMask |= 1 << base.id;
-
-        // Keep top player cleanly aligned on rising carrier so horizontal collision never side-ejects them
-        if (hops === 0) {
-          if (p.gravityDir === 1 && p.y + p.h > base.y && p.y + p.h - base.y <= 7.0) {
-            p.y = base.y - p.h;
-          } else if (
-            p.gravityDir === -1 &&
-            p.y < base.y + base.h &&
-            base.y + base.h - p.y <= 7.0
-          ) {
-            p.y = base.y + base.h;
-          }
-        }
-
-        p.x += base.vx * step;
-        const basePlat = this.findMovingPlatformBeneath(base);
-        if (basePlat) {
-          p.x += basePlat.vx * step;
-          p.y += basePlat.vy * step;
-        }
-        carryCurr = base;
-      }
-
-      // Horizontal move + world walls + gentle separation from interpolated teammates
+      // Horizontal move + world walls + anti-teleport solid separation from teammates
+      // (Moving-platform & stacked-teammate carry has already been applied via exact frame displacement Δx/Δy!)
+      const prevX = p.x;
       p.x += p.vx * step;
       this.resolveHorizontalWorld(p);
+
       for (let i = 0; i < this.players.length; i++) {
         const other = this.players[i];
         if (other.id === p.id || !other.alive) continue;
+        if (!rectsOverlap(p, other)) continue;
+
         const vertOverlap = Math.min(p.y + p.h, other.y + other.h) - Math.max(p.y, other.y);
-        if (vertOverlap <= 5 || !rectsOverlap(p, other)) continue;
-        if (p.x + p.w * 0.5 <= other.x + other.w * 0.5) {
-          p.x = other.x - p.w;
-        } else {
-          p.x = other.x + other.w;
+        const horizOverlap = Math.min(p.x + p.w, other.x + other.w) - Math.max(p.x, other.x);
+        // Never side-eject when players are vertically stacked (including double-hop RTT lag on rising elevators or jump-boosts)
+        const alignedVertStack =
+          other.gravityDir === p.gravityDir &&
+          horizOverlap > 14 &&
+          (Math.abs(p.y - other.y) >= 4 || Math.abs(p.vy) > 90 || Math.abs(carrierPlatVy) > 5);
+        if (alignedVertStack) continue;
+        const stackedVertically =
+          other.gravityDir === p.gravityDir &&
+          horizOverlap > 8 &&
+          Math.abs(p.y - other.y) >= 12;
+        const minVertOverlap = stackedVertically ? 24 : 14;
+        if (vertOverlap <= minVertOverlap) continue;
+
+        const prevCenterX = prevX + p.w * 0.5;
+        const otherCenterX = other.x + other.w * 0.5;
+        const pushLeft =
+          Math.abs(prevCenterX - otherCenterX) > 1.5
+            ? prevCenterX < otherCenterX
+            : p.x + p.w * 0.5 <= otherCenterX;
+
+        const targetX = pushLeft ? other.x - p.w : other.x + other.w;
+        const delta = targetX - p.x;
+        const movingIntoOther = (pushLeft && p.vx > 0) || (!pushLeft && p.vx < 0);
+
+        // When two teammates stand side-by-side on the same horizontal moving platform,
+        // the remote teammate lags ~100ms behind the platform's direction of travel.
+        // Do not shove the local player backward off the platform due to that RTT lag!
+        if (
+          !movingIntoOther &&
+          Math.abs(carrierPlatVx) > 5 &&
+          Math.abs(p.vx) < 20 &&
+          other.grounded &&
+          Math.abs(other.y - p.y) < 12
+        ) {
+          const otherAheadOnMover =
+            (carrierPlatVx > 0 && pushLeft) || (carrierPlatVx < 0 && !pushLeft);
+          const expectedLagAllowance = Math.abs(carrierPlatVx) * 0.16 + 4;
+          if (otherAheadOnMover && Math.abs(delta) <= expectedLagAllowance) {
+            continue;
+          }
         }
+
+        if (movingIntoOther) {
+          // Stop cleanly against teammate without snapping through on sudden latency overlap
+          const maxPull = Math.max(Math.abs(p.vx * step) + 2.5, 5.0);
+          p.x += Math.sign(delta) * Math.min(Math.abs(delta), maxPull);
+          p.vx = 0;
+        } else {
+          // Teammate walked into us: gently push instead of instant 20px latency teleport
+          const maxGentlePush = 4.5;
+          p.x += Math.sign(delta) * Math.min(Math.abs(delta), maxGentlePush);
+        }
+
         this.resolveHorizontalWorld(p);
       }
 
-      // Vertical move + world floors/bounce pads + landing on teammates' heads
+      // Vertical move + world floors/bounce pads + landing on/bonking teammates
       const prevBottom = p.y + p.h;
       const prevTop = p.y;
       const wasGrounded = p.grounded;
@@ -1382,16 +1374,27 @@ export class GameEngine {
         const horizOverlap = Math.min(p.x + p.w, other.x + other.w) - Math.max(p.x, other.x);
         if (horizOverlap <= 4 || !rectsOverlap(p, other)) continue;
 
-        if (p.gravityDir === 1 && prevBottom <= other.y + 10 && p.vy >= other.vy - 40) {
-          p.y = other.y - p.h;
-          p.vy = Math.min(0, other.vy);
-          p.grounded = true;
-          p.standingOnPlayer = true;
-        } else if (p.gravityDir === -1 && prevTop >= other.y + other.h - 10 && p.vy <= other.vy + 40) {
-          p.y = other.y + other.h;
-          p.vy = Math.max(0, other.vy);
-          p.grounded = true;
-          p.standingOnPlayer = true;
+        if (p.gravityDir === 1) {
+          if (prevBottom <= other.y + 18 && p.vy >= other.vy - 60) {
+            p.y = other.y - p.h;
+            p.vy = Math.min(0, other.vy);
+            p.grounded = true;
+            p.standingOnPlayer = true;
+          } else if (prevTop >= other.y + other.h - 14 && p.vy < 0) {
+            // Head-bonk from underneath teammate instead of clipping through and ejecting sideways
+            p.y = other.y + other.h;
+            p.vy = Math.max(0, other.vy);
+          }
+        } else {
+          if (prevTop >= other.y + other.h - 18 && p.vy <= other.vy + 60) {
+            p.y = other.y + other.h;
+            p.vy = Math.max(0, other.vy);
+            p.grounded = true;
+            p.standingOnPlayer = true;
+          } else if (prevBottom <= other.y + 14 && p.vy > 0) {
+            p.y = other.y - p.h;
+            p.vy = Math.min(0, other.vy);
+          }
         }
       }
 
@@ -1443,7 +1446,7 @@ export class GameEngine {
     const buf = this.snapshotBuffer;
     if (buf.length === 0) return;
 
-    const INTERP_DELAY_MS = 40;
+    const INTERP_DELAY_MS = 45;
     const renderTime = nowMs - INTERP_DELAY_MS;
 
     // Drop snapshots older than needed while keeping at least one bracketing snapshot <= renderTime
@@ -1464,9 +1467,9 @@ export class GameEngine {
     const span = s1.recvTime - s0.recvTime;
     const rawT = span > 0.5 ? (renderTime - s0.recvTime) / span : 1;
     const t = Math.max(0, Math.min(1, rawT));
-    const extrapSec = rawT > 1 ? Math.min(0.03, (renderTime - s1.recvTime) / 1000) : 0;
 
-    // 1. Interpolate remote players (never overwrite local authoritative player unless dying)
+    // 1. Interpolate remote players on the exact same pure [0, 1] timeline as dynamic platforms
+    //    (zero velocity overshoot into walls or phase drift off moving platforms!)
     const n = Math.min(this.players.length, s1.snap.players.length);
     for (let i = 0; i < n; i++) {
       if (i === this.myPlayerId && !this.dying) continue;
@@ -1480,8 +1483,8 @@ export class GameEngine {
         lp.x = p1.x;
         lp.y = p1.y;
       } else {
-        lp.x = p0.x + (p1.x - p0.x) * t + p1.vx * extrapSec * 0.45;
-        lp.y = p0.y + (p1.y - p0.y) * t + p1.vy * extrapSec * 0.45;
+        lp.x = p0.x + (p1.x - p0.x) * t;
+        lp.y = p0.y + (p1.y - p0.y) * t;
       }
       lp.lookX = p0.lookX + (p1.lookX - p0.lookX) * t;
       lp.lookY = p0.lookY + (p1.lookY - p0.lookY) * t;
@@ -1569,19 +1572,221 @@ export class GameEngine {
         return;
       }
 
-      // 1. Smoothly interpolate remote players & dynamic world objects (40ms buffer)
-      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      this.applyInterpolatedRemoteState(nowMs);
-
-      // 2. Client-Authoritative 0ms physics for your own character (zero rubber-banding!)
-      if (
+      // 1. Snapshot pre-interpolation positions of dynamic platforms & remote teammates
+      //    so we carry our local player by their EXACT frame displacement (Δx, Δy) with 0.00px drift!
+      const canSimulateSelf =
         this.screen === 'PLAYING' &&
         !this.dying &&
         this.myPlayerId !== null &&
-        this.players[this.myPlayerId] &&
-        this.players[this.myPlayerId].alive
-      ) {
+        Boolean(this.players[this.myPlayerId]) &&
+        this.players[this.myPlayerId].alive;
+
+      let carrierPlatIdx = -1;
+      let carrierPlatPrevX = 0;
+      let carrierPlatPrevY = 0;
+      let carrierPlayerIdx = -1;
+      let carrierPlayerPrevX = 0;
+      let carrierPlayerPrevY = 0;
+      const prevDynamicPos = new Map<number, { x: number; y: number }>();
+      const prevRemotePlayerY = new Map<number, number>();
+
+      if (canSimulateSelf && this.myPlayerId !== null) {
         const self = this.players[this.myPlayerId];
+
+        for (let i = 0; i < this.players.length; i++) {
+          if (i !== this.myPlayerId && this.players[i].alive) {
+            prevRemotePlayerY.set(i, this.players[i].y);
+          }
+        }
+
+        for (let j = 0; j < this.platforms.length; j++) {
+          const plat = this.platforms[j];
+          if (plat.kind === 'mover' || plat.kind === 'slider' || plat.kind === 'gate') {
+            prevDynamicPos.set(j, { x: plat.x, y: plat.y });
+            if (carrierPlatIdx === -1 && this.isPlatformSolidFor(plat, self.id)) {
+              const horiz = self.x + self.w > plat.x + 1 && self.x < plat.x + plat.w - 1;
+              const distY =
+                self.gravityDir === 1
+                  ? Math.abs(self.y + self.h - plat.y)
+                  : Math.abs(self.y - (plat.y + plat.h));
+              const velOk =
+                self.gravityDir === 1 ? self.vy >= -40 : self.vy <= 40;
+              if (horiz && distY <= 6.5 && velOk) {
+                carrierPlatIdx = j;
+                carrierPlatPrevX = plat.x;
+                carrierPlatPrevY = plat.y;
+              }
+            }
+          }
+        }
+
+        if (carrierPlatIdx === -1) {
+          for (let i = 0; i < this.players.length; i++) {
+            if (i === this.myPlayerId) continue;
+            const other = this.players[i];
+            if (!other.alive || other.gravityDir !== self.gravityDir) continue;
+            const horiz = self.x + self.w > other.x + 2 && self.x < other.x + other.w - 2;
+            const distY =
+              self.gravityDir === 1
+                ? Math.abs(self.y + self.h - other.y)
+                : Math.abs(self.y - (other.y + other.h));
+            const velOk =
+              self.gravityDir === 1
+                ? self.vy >= other.vy - 60
+                : self.vy <= other.vy + 60;
+            if (horiz && distY <= 8.0 && velOk) {
+              carrierPlayerIdx = i;
+              carrierPlayerPrevX = other.x;
+              carrierPlayerPrevY = other.y;
+              break;
+            }
+          }
+        }
+      }
+
+      // 2. Smoothly interpolate remote players & dynamic world objects (45ms buffer)
+      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      this.applyInterpolatedRemoteState(nowMs);
+
+      // 3. Apply exact frame-displacement carry BEFORE running local physics
+      let carrierPlatVx = 0;
+      let carrierPlatVy = 0;
+      if (canSimulateSelf && this.myPlayerId !== null) {
+        const self = this.players[this.myPlayerId];
+
+        if (carrierPlatIdx !== -1) {
+          const plat = this.platforms[carrierPlatIdx];
+          if (plat && this.isPlatformSolidFor(plat, self.id)) {
+            const dx = plat.x - carrierPlatPrevX;
+            const dy = plat.y - carrierPlatPrevY;
+            if (Math.abs(dx) < 80 && Math.abs(dy) < 80) {
+              carrierPlatVx = plat.vx;
+              carrierPlatVy = plat.vy;
+              // Move vertically first & respect ceilings so a rising platform never triggers horizontal teleport
+              if (self.gravityDir === 1) {
+                self.y = plat.y - self.h;
+              } else {
+                self.y = plat.y + plat.h;
+              }
+              if (Math.abs(dy) > 0.0001) {
+                for (let j = 0; j < this.platforms.length; j++) {
+                  if (j === carrierPlatIdx) continue;
+                  const wall = this.platforms[j];
+                  if (!this.isPlatformSolidFor(wall, self.id) || !rectsOverlap(self, wall)) continue;
+                  if (dy < 0) {
+                    self.y = wall.y + wall.h;
+                  } else {
+                    self.y = wall.y - self.h;
+                  }
+                }
+              }
+              if (Math.abs(dx) > 0.0001) {
+                self.x += dx;
+                this.resolveHorizontalWorld(self);
+              }
+            }
+          }
+        } else if (carrierPlayerIdx !== -1) {
+          const carrier = this.players[carrierPlayerIdx];
+          if (carrier && carrier.alive) {
+            const dx = carrier.x - carrierPlayerPrevX;
+            const dy = carrier.y - carrierPlayerPrevY;
+            if (Math.abs(dx) < 80 && Math.abs(dy) < 80) {
+              self.y += dy;
+              // Keep flush on carrier's head so a rising teammate/platform NEVER side-ejects us
+              if (self.gravityDir === 1 && self.y + self.h >= carrier.y - 4 && self.y + self.h <= carrier.y + 18) {
+                self.y = carrier.y - self.h;
+              } else if (
+                self.gravityDir === -1 &&
+                self.y <= carrier.y + carrier.h + 4 &&
+                self.y >= carrier.y + carrier.h - 18
+              ) {
+                self.y = carrier.y + carrier.h;
+              }
+              if (Math.abs(dy) > 0.0001) {
+                for (let j = 0; j < this.platforms.length; j++) {
+                  const wall = this.platforms[j];
+                  if (!this.isPlatformSolidFor(wall, self.id) || !rectsOverlap(self, wall)) continue;
+                  if (dy < 0) {
+                    self.y = wall.y + wall.h;
+                  } else {
+                    self.y = wall.y - self.h;
+                  }
+                }
+              }
+              if (Math.abs(dx) > 0.0001) {
+                self.x += dx;
+                this.resolveHorizontalWorld(self);
+              }
+            }
+          }
+        }
+
+        // Resolve any remote teammate rising into self from underneath (prevents jump-boost side-ejection!)
+        for (const [i, prevY] of prevRemotePlayerY.entries()) {
+          const other = this.players[i];
+          if (!other || !other.alive || other.gravityDir !== self.gravityDir) continue;
+          const dy = other.y - prevY;
+          if (!rectsOverlap(self, other)) continue;
+          const horizOverlap = Math.min(self.x + self.w, other.x + other.w) - Math.max(self.x, other.x);
+          if (horizOverlap <= 4) continue;
+          const overlapTop = self.y + self.h - other.y;
+          const overlapBottom = other.y + other.h - self.y;
+          if (self.gravityDir === 1 && dy < -0.2 && overlapTop <= 18 && overlapTop <= overlapBottom) {
+            self.y = other.y - self.h;
+            if (self.vy > other.vy) self.vy = Math.min(0, other.vy);
+            self.grounded = true;
+            self.standingOnPlayer = true;
+          } else if (self.gravityDir === -1 && dy > 0.2 && overlapBottom <= 18 && overlapBottom < overlapTop) {
+            self.y = other.y + other.h;
+            if (self.vy < other.vy) self.vy = Math.max(0, other.vy);
+            self.grounded = true;
+            self.standingOnPlayer = true;
+          }
+        }
+
+        // Resolve any dynamic platform that just moved into self (e.g. rising elevator scooping mid-air player)
+        for (const [j, prevPos] of prevDynamicPos.entries()) {
+          const plat = this.platforms[j];
+          if (!plat || !this.isPlatformSolidFor(plat, self.id)) continue;
+          const dx = plat.x - prevPos.x;
+          const dy = plat.y - prevPos.y;
+          if (Math.abs(dx) < 0.001 && Math.abs(dy) < 0.001) continue;
+          if (!rectsOverlap(self, plat)) continue;
+
+          const overlapTop = self.y + self.h - plat.y;
+          const overlapBottom = plat.y + plat.h - self.y;
+          const overlapLeft = self.x + self.w - plat.x;
+          const overlapRight = plat.x + plat.w - self.x;
+
+          // Prefer vertical landing if platform rose into our feet (prevents sideways teleport!)
+          if (dy < 0 && overlapTop <= 18 && overlapTop <= overlapBottom) {
+            self.y = plat.y - self.h;
+            if (self.gravityDir === 1 && self.vy > 0) self.vy = 0;
+            if (self.gravityDir === 1) self.grounded = true;
+          } else if (dy > 0 && overlapBottom <= 18 && overlapBottom < overlapTop) {
+            self.y = plat.y + plat.h;
+            if (self.gravityDir === -1 && self.vy < 0) self.vy = 0;
+            if (self.gravityDir === -1) self.grounded = true;
+          } else {
+            const minVert = Math.min(overlapTop, overlapBottom);
+            const minHoriz = Math.min(overlapLeft, overlapRight);
+            if (minVert <= minHoriz) {
+              if (overlapTop <= overlapBottom) {
+                self.y = plat.y - self.h;
+              } else {
+                self.y = plat.y + plat.h;
+              }
+            } else if (overlapLeft < overlapRight) {
+              self.x = plat.x - self.w;
+              this.resolveHorizontalWorld(self);
+            } else {
+              self.x = plat.x + plat.w;
+              this.resolveHorizontalWorld(self);
+            }
+          }
+        }
+
         const jumpPressed = this.queuedLocalJump;
         const jumpReleased = this.queuedLocalJumpRelease;
         this.queuedLocalJump = false;
@@ -1593,6 +1798,8 @@ export class GameEngine {
           this.localOnlineInput,
           jumpPressed,
           jumpReleased,
+          carrierPlatVx,
+          carrierPlatVy,
         );
         this.updatePlayerCosmetics(self, dt);
       }
@@ -1661,13 +1868,13 @@ export class GameEngine {
       return;
     }
 
-    this.levelTime += dt;
     if (!this.dying && this.levelClearTimer <= 0) {
       this.elapsedSeconds += dt;
     }
 
     // Handle level clear celebration delay
     if (this.levelClearTimer > 0) {
+      this.levelTime += dt;
       this.levelClearTimer -= dt;
       this.door.openAnim = Math.min(1, this.door.openAnim + dt * 5);
       if (this.levelClearTimer <= 0) {
@@ -1685,6 +1892,7 @@ export class GameEngine {
 
     // Wait for any key press after a brief death impact lockout
     if (this.dying) {
+      this.levelTime += dt;
       if (this.restartTimer > 0) {
         this.restartTimer = Math.max(0, this.restartTimer - dt);
         if (this.restartTimer <= 0) {
@@ -1701,10 +1909,11 @@ export class GameEngine {
       return;
     }
 
-    // Sub-stepped physics for crisp collision and zero tunneling
+    // Sub-stepped physics for crisp collision, exact moving-platform velocity, and zero tunneling
     let remaining = dt;
     while (remaining > 0.00001) {
       const step = Math.min(remaining, MAX_SUBSTEP);
+      this.levelTime += step;
       this.stepPhysics(step);
       if (this.dying || this.levelClearTimer > 0) break;
       remaining -= step;
@@ -1800,6 +2009,52 @@ export class GameEngine {
       this.currentWind = 0;
     }
 
+    // 0. Snapshot who is standing on which moving platform / teammate BEFORE platforms move this substep
+    const prePlatIdx: number[] = new Array(n).fill(-1);
+    const prePlatPos = new Map<number, { x: number; y: number }>();
+    const carrierOf: number[] = new Array(n).fill(-1);
+
+    if (!this.headless || !this.clientAuthoritative) {
+      for (let j = 0; j < this.platforms.length; j++) {
+        const plat = this.platforms[j];
+        if (plat.kind === 'mover' || plat.kind === 'slider' || plat.kind === 'gate') {
+          prePlatPos.set(j, { x: plat.x, y: plat.y });
+        }
+      }
+      for (let i = 0; i < n; i++) {
+        const a = this.players[i];
+        if (!a.alive) continue;
+        for (const j of prePlatPos.keys()) {
+          const plat = this.platforms[j];
+          if (!this.isPlatformSolidFor(plat, a.id)) continue;
+          const horiz = a.x + a.w > plat.x + 1 && a.x < plat.x + plat.w - 1;
+          const distY =
+            a.gravityDir === 1
+              ? Math.abs(a.y + a.h - plat.y)
+              : Math.abs(a.y - (plat.y + plat.h));
+          if (horiz && distY <= 4.5 && (a.gravityDir === 1 ? a.vy >= -30 : a.vy <= 30)) {
+            prePlatIdx[i] = j;
+            break;
+          }
+        }
+        if (prePlatIdx[i] !== -1) continue;
+        for (let j = 0; j < n; j++) {
+          if (i === j) continue;
+          const b = this.players[j];
+          if (!b.alive || a.gravityDir !== b.gravityDir) continue;
+          const horizOverlap = a.x + a.w > b.x + 2 && a.x < b.x + b.w - 2;
+          const onTop =
+            a.gravityDir === 1
+              ? Math.abs(a.y + a.h - b.y) <= 3.5 && a.vy >= b.vy - 35
+              : Math.abs(a.y - (b.y + b.h)) <= 3.5 && a.vy <= b.vy + 35;
+          if (horizOverlap && onTop) {
+            carrierOf[i] = j;
+            break;
+          }
+        }
+      }
+    }
+
     // 1. Update dynamic platforms & buttons
     this.updatePlatformsAndButtons(dt);
 
@@ -1880,27 +2135,6 @@ export class GameEngine {
       inputs[i] = this.getHorizontalInput(i) * invertMult;
     }
 
-    // Determine who was standing on whom before this sub-step (for multi-player totem carry!)
-    const carrierOf: number[] = new Array(n).fill(-1);
-    for (let i = 0; i < n; i++) {
-      const a = this.players[i];
-      if (!a.alive) continue;
-      for (let j = 0; j < n; j++) {
-        if (i === j) continue;
-        const b = this.players[j];
-        if (!b.alive || a.gravityDir !== b.gravityDir) continue;
-        const horizOverlap = a.x + a.w > b.x + 2 && a.x < b.x + b.w - 2;
-        const onTop =
-          a.gravityDir === 1
-            ? Math.abs(a.y + a.h - b.y) <= 2.5 && a.vy >= b.vy - 30
-            : Math.abs(a.y - (b.y + b.h)) <= 2.5 && a.vy <= b.vy + 30;
-        if (horizOverlap && onTop) {
-          carrierOf[i] = j;
-          break;
-        }
-      }
-    }
-
     for (let i = 0; i < n; i++) {
       const p = this.players[i];
       if (!p.alive) continue;
@@ -1959,20 +2193,24 @@ export class GameEngine {
       }
     }
 
-    // 3. Apply moving platform rider carry before horizontal step (and save carry for stacked teammates!)
+    // 3. Apply exact moving-platform displacement carry (pre-move -> post-move) before horizontal step
     const platCarryX: number[] = new Array(n).fill(0);
     const platCarryY: number[] = new Array(n).fill(0);
     for (let i = 0; i < n; i++) {
       const p = this.players[i];
       if (!p.alive) continue;
-      const plat = this.findMovingPlatformBeneath(p);
-      if (plat) {
-        const dx = plat.vx * dt;
-        const dy = plat.vy * dt;
-        platCarryX[i] = dx;
-        platCarryY[i] = dy;
-        p.x += dx;
-        p.y += dy;
+      const pj = prePlatIdx[i];
+      if (pj !== -1) {
+        const plat = this.platforms[pj];
+        const prev = prePlatPos.get(pj);
+        if (plat && prev && this.isPlatformSolidFor(plat, p.id)) {
+          const dx = plat.x - prev.x;
+          const dy = plat.y - prev.y;
+          platCarryX[i] = dx;
+          platCarryY[i] = dy;
+          p.x += dx;
+          p.y += dy;
+        }
       }
     }
 
@@ -1985,6 +2223,41 @@ export class GameEngine {
         this.players[i].y += platCarryY[base];
         base = carrierOf[base];
         hops++;
+      }
+    }
+
+    // Resolve any rising platform scooping a player vertically & clamp vertical carry against ceilings
+    // before horizontal wall checks run
+    for (let i = 0; i < n; i++) {
+      const p = this.players[i];
+      if (!p.alive) continue;
+      const carryDy = platCarryY[i] !== 0 ? platCarryY[i] : carrierOf[i] !== -1 ? platCarryY[carrierOf[i]] : 0;
+      if (carryDy !== 0) {
+        for (let j = 0; j < this.platforms.length; j++) {
+          if (j === prePlatIdx[i]) continue;
+          const wall = this.platforms[j];
+          if (!this.isPlatformSolidFor(wall, p.id) || !rectsOverlap(p, wall)) continue;
+          if (carryDy < 0) {
+            p.y = wall.y + wall.h;
+          } else {
+            p.y = wall.y - p.h;
+          }
+        }
+      }
+      for (const [j, prev] of prePlatPos.entries()) {
+        const plat = this.platforms[j];
+        if (!plat || !this.isPlatformSolidFor(plat, p.id)) continue;
+        const dy = plat.y - prev.y;
+        if (dy === 0 || !rectsOverlap(p, plat)) continue;
+        const overlapTop = p.y + p.h - plat.y;
+        const overlapBottom = plat.y + plat.h - p.y;
+        if (dy < 0 && overlapTop <= 14 && overlapTop <= overlapBottom) {
+          p.y = plat.y - p.h;
+          if (p.gravityDir === 1 && p.vy > 0) p.vy = 0;
+        } else if (dy > 0 && overlapBottom <= 14 && overlapBottom < overlapTop) {
+          p.y = plat.y + plat.h;
+          if (p.gravityDir === -1 && p.vy < 0) p.vy = 0;
+        }
       }
     }
 
@@ -2198,23 +2471,6 @@ export class GameEngine {
     return true;
   }
 
-  private findMovingPlatformBeneath(p: PlayerState): PlatformState | null {
-    for (let j = 0; j < this.platforms.length; j++) {
-      const plat = this.platforms[j];
-      if (!this.isPlatformSolidFor(plat, p.id)) continue;
-      if (plat.vx === 0 && plat.vy === 0) continue;
-      const horizOverlap = p.x + p.w > plat.x + 1 && p.x < plat.x + plat.w - 1;
-      const onSurf =
-        p.gravityDir === 1
-          ? Math.abs(p.y + p.h - plat.y) <= 5.5
-          : Math.abs(p.y - (plat.y + plat.h)) <= 5.5;
-      if (horizOverlap && onSurf) {
-        return plat;
-      }
-    }
-    return null;
-  }
-
   private updatePlatformsAndButtons(dt: number): void {
     const n = this.players.length;
 
@@ -2314,8 +2570,9 @@ export class GameEngine {
         const target = anyBtnActive ? 1 : 0;
         const prevY = plat.y;
         plat.openProgress = moveTowards(plat.openProgress, target, dt * 3.2);
+        const safeDt = Math.max(dt, 0.0001);
         plat.y = plat.originY + (plat.retractDy ?? 140) * plat.openProgress;
-        plat.vy = (plat.y - prevY) / dt;
+        plat.vy = (plat.y - prevY) / safeDt;
       } else if (plat.kind === 'crumble') {
         if (plat.triggered && !plat.fallen) {
           plat.timer -= dt;
@@ -2352,10 +2609,11 @@ export class GameEngine {
           const speed = plat.slideSpeed ?? 320;
           const prevX = plat.x;
           const prevY = plat.y;
+          const safeDt = Math.max(dt, 0.0001);
           plat.x = moveTowards(plat.x, targetX, speed * dt);
           plat.y = moveTowards(plat.y, targetY, speed * dt);
-          plat.vx = (plat.x - prevX) / dt;
-          plat.vy = (plat.y - prevY) / dt;
+          plat.vx = (plat.x - prevX) / safeDt;
+          plat.vy = (plat.y - prevY) / safeDt;
           if (Math.abs(plat.x - targetX) < 0.5 && Math.abs(plat.y - targetY) < 0.5) {
             plat.x = targetX;
             plat.y = targetY;
@@ -2368,10 +2626,11 @@ export class GameEngine {
         const t = 0.5 - 0.5 * Math.cos(((this.levelTime + phase) / period) * Math.PI * 2);
         const prevX = plat.x;
         const prevY = plat.y;
+        const safeDt = Math.max(dt, 0.0001);
         plat.x = plat.originX + (plat.moveDx ?? 0) * t;
         plat.y = plat.originY + (plat.moveDy ?? 0) * t;
-        plat.vx = (plat.x - prevX) / dt;
-        plat.vy = (plat.y - prevY) / dt;
+        plat.vx = (plat.x - prevX) / safeDt;
+        plat.vy = (plat.y - prevY) / safeDt;
       }
     }
   }
@@ -2411,7 +2670,7 @@ export class GameEngine {
           if (!p1.alive) continue;
 
           const vertOverlap = Math.min(p0.y + p0.h, p1.y + p1.h) - Math.max(p0.y, p1.y);
-          if (vertOverlap <= 5) continue;
+          if (vertOverlap <= 11) continue;
           if (!rectsOverlap(p0, p1)) continue;
 
           const leftP = p0.x + p0.w * 0.5 <= p1.x + p1.w * 0.5 ? p0 : p1;
@@ -3143,10 +3402,24 @@ export class GameEngine {
     return parts.slice(0, 3).join(' · ');
   }
 
+  public getSwapTarget(sourceId: number | null): PlayerState | null {
+    const def = this.getCurrentLevelDef();
+    if (!def.allowSwap) return null;
+    const alivePlayers = this.players.filter((p) => p.alive);
+    if (alivePlayers.length < 2) return null;
+    const idx =
+      sourceId !== null ? alivePlayers.findIndex((p) => p.id === sourceId) : 0;
+    if (idx === -1) return null;
+    return alivePlayers[(idx + 1) % alivePlayers.length] ?? null;
+  }
+
   public getHudSnapshot(): HudSnapshot {
     const def = this.getCurrentLevelDef();
     const chIdx = Math.min(CHAPTERS.length - 1, Math.floor(this.levelIndex / 10));
     const chapter = CHAPTERS[chIdx] ?? CHAPTERS[0];
+    const swapTarget = def.allowSwap
+      ? this.getSwapTarget(this.onlineMode ? this.myPlayerId : 0)
+      : null;
     return {
       screen: this.screen,
       levelIndex: this.levelIndex,
@@ -3167,6 +3440,8 @@ export class GameEngine {
       clearedLevels: Array.from(this.clearedLevels).sort((a, b) => a - b),
       allowSwap: Boolean(def.allowSwap),
       swapReady: this.swapCooldown <= 0.01,
+      swapTargetName: swapTarget ? swapTarget.name : null,
+      swapTargetColor: swapTarget ? swapTarget.color : null,
       controlsInverted: Boolean(def.invertControlsOnKey && this.key.collected),
       onlineMode: this.onlineMode,
       roomCode: this.roomCode,
@@ -3178,7 +3453,7 @@ export class GameEngine {
   private emitHud(force: boolean): void {
     if (this.headless) return;
     const snap = this.getHudSnapshot();
-    const hash = `${snap.screen}|${snap.levelIndex}|${snap.deaths}|${snap.hasKey}|${snap.playersAtDoor}|${snap.totalPlayers}|${snap.muted}|${snap.elapsedSeconds}|${snap.levelClearedBanner}|${snap.clearedLevels.length}|${snap.swapReady}|${snap.controlsInverted}|${snap.onlineMode}|${snap.roomCode}|${snap.myPlayerId}|${snap.isHost}`;
+    const hash = `${snap.screen}|${snap.levelIndex}|${snap.deaths}|${snap.hasKey}|${snap.playersAtDoor}|${snap.totalPlayers}|${snap.muted}|${snap.elapsedSeconds}|${snap.levelClearedBanner}|${snap.clearedLevels.length}|${snap.swapReady}|${snap.swapTargetName ?? ''}|${snap.controlsInverted}|${snap.onlineMode}|${snap.roomCode}|${snap.myPlayerId}|${snap.isHost}`;
     if (force || hash !== this.lastSnapshotHash) {
       this.lastSnapshotHash = hash;
       this.onHudChange(snap);

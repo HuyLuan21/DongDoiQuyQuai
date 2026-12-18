@@ -74,11 +74,26 @@ export function GameHud({ hud, onRestart, onToggleMute, onPause }: GameHudProps)
             )}
             {hud.allowSwap && (
               <span
-                className={`font-mono-num text-xs font-bold ${
+                className={`inline-flex items-center gap-1 font-mono-num text-xs font-bold ${
                   hud.swapReady ? 'text-[#D9480F]' : 'text-[#1F1D1B]/40'
                 }`}
               >
-                · {hud.swapReady ? 'Space: Đổi chỗ' : 'Space: Đang hồi...'}
+                ·{' '}
+                {hud.swapReady ? (
+                  <>
+                    <span>Space: Đổi →</span>
+                    {hud.swapTargetColor && (
+                      <span
+                        className="inline-block h-2.5 w-2.5 border border-[#1F1D1B]"
+                        style={{ backgroundColor: hud.swapTargetColor }}
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span>{hud.swapTargetName ?? 'Đồng đội'}</span>
+                  </>
+                ) : (
+                  'Space: Đang hồi...'
+                )}
               </span>
             )}
             {hud.onlineMode && hud.roomCode && myPalette && hud.myPlayerId !== null && (

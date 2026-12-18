@@ -48,6 +48,8 @@ const INITIAL_HUD: HudSnapshot = {
   clearedLevels: [],
   allowSwap: false,
   swapReady: true,
+  swapTargetName: null,
+  swapTargetColor: null,
   controlsInverted: false,
   onlineMode: false,
   roomCode: null,

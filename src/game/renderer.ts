@@ -110,6 +110,11 @@ export function renderGame(ctx: CanvasRenderingContext2D, engine: GameEngine): v
     drawTetherRope(ctx, engine, levelDef.ropeLength);
   }
 
+  // 8.7 Swap-target preview arrow so you always know who you'll swap with before pressing Space
+  if (levelDef.allowSwap && !engine.dying) {
+    drawSwapTargetPreview(ctx, engine);
+  }
+
   // 8.8 Instant Swap lightning beams (Chapter 3+)
   if (engine.swapBeams.length > 0) {
     drawSwapBeams(ctx, engine);
@@ -620,33 +625,167 @@ function drawTetherRope(
 }
 
 function drawSwapBeams(ctx: CanvasRenderingContext2D, engine: GameEngine): void {
+  const crowded = engine.swapBeams.length > 2;
+  const jitter = crowded ? 5 : 16;
+  const alphaMult = crowded ? 0.36 : 1;
+
   for (let b = 0; b < engine.swapBeams.length; b++) {
     const beam = engine.swapBeams[b];
-    const alpha = Math.max(0, beam.timer / beam.maxTimer);
+    const alpha = Math.max(0, beam.timer / beam.maxTimer) * alphaMult;
 
     ctx.save();
     ctx.globalAlpha = alpha;
-    const steps = 7;
+    const steps = crowded ? 4 : 7;
     ctx.beginPath();
     ctx.moveTo(beam.x1, beam.y1);
     for (let i = 1; i < steps; i++) {
       const t = i / steps;
-      const bx = beam.x1 + (beam.x2 - beam.x1) * t + (Math.random() - 0.5) * 18;
-      const by = beam.y1 + (beam.y2 - beam.y1) * t + (Math.random() - 0.5) * 18;
+      const bx = beam.x1 + (beam.x2 - beam.x1) * t + (Math.random() - 0.5) * jitter;
+      const by = beam.y1 + (beam.y2 - beam.y1) * t + (Math.random() - 0.5) * jitter;
       ctx.lineTo(bx, by);
     }
     ctx.lineTo(beam.x2, beam.y2);
 
     ctx.strokeStyle = '#1F1D1B';
-    ctx.lineWidth = 7;
+    ctx.lineWidth = crowded ? 3.8 : 7;
     ctx.lineCap = 'round';
     ctx.stroke();
 
     ctx.strokeStyle = '#FFE066';
-    ctx.lineWidth = 3.2;
+    ctx.lineWidth = crowded ? 1.8 : 3.2;
     ctx.stroke();
     ctx.restore();
   }
+}
+
+function drawSwapTargetPreview(ctx: CanvasRenderingContext2D, engine: GameEngine): void {
+  const alive = engine.players.filter((p) => p.alive);
+  if (alive.length < 2) return;
+
+  const isLocalTwoPlayer = !engine.onlineMode;
+  const sourceIdx = isLocalTwoPlayer
+    ? 0
+    : engine.myPlayerId !== null
+      ? alive.findIndex((p) => p.id === engine.myPlayerId)
+      : -1;
+  if (sourceIdx === -1) return;
+
+  const src = alive[sourceIdx];
+  const dst = alive[(sourceIdx + 1) % alive.length];
+  if (!src || !dst || src.id === dst.id) return;
+
+  const ready = engine.swapCooldown <= 0.01;
+  const accent = ready ? '#F59F00' : '#868E96';
+  const pulse = 0.5 + 0.5 * Math.sin(engine.time * 6.5);
+
+  const x1 = src.x + src.w * 0.5;
+  const y1 = src.y + src.h * 0.5;
+  const x2 = dst.x + dst.w * 0.5;
+  const y2 = dst.y + dst.h * 0.5;
+  const dist = Math.hypot(x2 - x1, y2 - y1);
+
+  ctx.save();
+
+  // 1. Crisp pulsing 4-corner reticle brackets around ONLY your single swap destination
+  const drawTargetBrackets = (target: PlayerState) => {
+    const pad = 4 + pulse * 2.2;
+    const bx = target.x - pad;
+    const by = target.y - pad;
+    const bw = target.w + pad * 2;
+    const bh = target.h + pad * 2;
+    const cornerLen = 7;
+
+    ctx.globalAlpha = ready ? 0.92 : 0.42;
+    ctx.lineCap = 'square';
+    ctx.lineJoin = 'miter';
+
+    const traceCorners = () => {
+      ctx.beginPath();
+      ctx.moveTo(bx, by + cornerLen);
+      ctx.lineTo(bx, by);
+      ctx.lineTo(bx + cornerLen, by);
+      ctx.moveTo(bx + bw - cornerLen, by);
+      ctx.lineTo(bx + bw, by);
+      ctx.lineTo(bx + bw, by + cornerLen);
+      ctx.moveTo(bx + bw, by + bh - cornerLen);
+      ctx.lineTo(bx + bw, by + bh);
+      ctx.lineTo(bx + bw - cornerLen, by + bh);
+      ctx.moveTo(bx + cornerLen, by + bh);
+      ctx.lineTo(bx, by + bh);
+      ctx.lineTo(bx, by + bh - cornerLen);
+    };
+
+    ctx.strokeStyle = PALETTE.ink;
+    ctx.lineWidth = 4.2;
+    traceCorners();
+    ctx.stroke();
+
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 2.1;
+    traceCorners();
+    ctx.stroke();
+  };
+
+  drawTargetBrackets(dst);
+
+  // 2. Floating compact "⇄" target tag right above the destination player (zero screen-crossing lines!)
+  const bob = pulse * 3;
+  const badgeX = x2;
+  const badgeY = dst.gravityDir === 1 ? dst.y - 27 - bob : dst.y + dst.h + 29 + bob;
+  const badgeW = 22;
+  const badgeH = 15;
+
+  ctx.globalAlpha = ready ? 0.96 : 0.52;
+  ctx.fillStyle = accent;
+  ctx.strokeStyle = PALETTE.ink;
+  ctx.lineWidth = 1.8;
+  roundRectPath(ctx, badgeX - badgeW * 0.5, badgeY - badgeH * 0.5, badgeW, badgeH, 4);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.font = '800 10px "JetBrains Mono", monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = PALETTE.ink;
+  ctx.fillText('⇄', badgeX, badgeY + 0.5);
+
+  // 3. Compact personal mini-compass chevron orbiting right around YOUR character
+  //    Points directly toward your swap target without drawing any messy line across the map!
+  if (dist >= 46) {
+    const drawCompassArrow = (fromX: number, fromY: number, angle: number) => {
+      const orbitR = 26 + pulse * 1.5;
+      const tipX = fromX + Math.cos(angle) * (orbitR + 7);
+      const tipY = fromY + Math.sin(angle) * (orbitR + 7);
+      const baseX = fromX + Math.cos(angle) * orbitR;
+      const baseY = fromY + Math.sin(angle) * orbitR;
+      const perpX = -Math.sin(angle);
+      const perpY = Math.cos(angle);
+
+      ctx.globalAlpha = ready ? 0.92 : 0.38;
+      ctx.beginPath();
+      ctx.moveTo(tipX, tipY);
+      ctx.lineTo(baseX + perpX * 5.2, baseY + perpY * 5.2);
+      ctx.lineTo(baseX - Math.cos(angle) * 2.2, baseY - Math.sin(angle) * 2.2);
+      ctx.lineTo(baseX - perpX * 5.2, baseY - perpY * 5.2);
+      ctx.closePath();
+
+      ctx.fillStyle = accent;
+      ctx.fill();
+      ctx.strokeStyle = PALETTE.ink;
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+    };
+
+    const angleToDst = Math.atan2(y2 - y1, x2 - x1);
+    drawCompassArrow(x1, y1, angleToDst);
+
+    // In Local 2P (exact mutual swap), show the matching mini-compass on P2 as well
+    if (isLocalTwoPlayer) {
+      drawCompassArrow(x2, y2, angleToDst + Math.PI);
+    }
+  }
+
+  ctx.restore();
 }
 
 function drawWindStreaks(ctx: CanvasRenderingContext2D, wind: number, time: number): void {
