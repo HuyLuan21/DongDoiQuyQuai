@@ -13,7 +13,17 @@ interface LanAddressInfo {
 interface LanInfoResponse {
   port: number;
   isDesktop: boolean;
+  canControlTunnel?: boolean;
   addresses: LanAddressInfo[];
+}
+
+interface TunnelStatusResponse {
+  supported: boolean;
+  canControl?: boolean;
+  status: 'idle' | 'downloading' | 'starting' | 'running' | 'error';
+  url: string | null;
+  error: string | null;
+  downloadProgress: number | null;
 }
 
 interface OnlineLobbyModalProps {
@@ -72,7 +82,9 @@ export function OnlineLobbyModal({
   const [joinCode, setJoinCode] = useState<string>(initialJoinCode?.toUpperCase() ?? '');
   const [lanHost, setLanHost] = useState<string>(loadSavedLanHost);
   const [lanInfo, setLanInfo] = useState<LanInfoResponse | null>(null);
-  const [copiedType, setCopiedType] = useState<'link' | 'code' | 'lan' | null>(null);
+  const [tunnel, setTunnel] = useState<TunnelStatusResponse | null>(null);
+  const [tunnelBusy, setTunnelBusy] = useState<boolean>(false);
+  const [copiedType, setCopiedType] = useState<'link' | 'code' | 'lan' | 'internet' | null>(null);
 
   const isLocalHostPage =
     window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
@@ -89,10 +101,44 @@ export function OnlineLobbyModal({
       .catch(() => {
         // Ignore when offline or not supported
       });
+    fetch('/api/tunnel/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: TunnelStatusResponse | null) => {
+        if (active && data && typeof data.status === 'string') {
+          setTunnel(data);
+        }
+      })
+      .catch(() => {
+        // Ignore
+      });
     return () => {
       active = false;
     };
   }, []);
+
+  // Poll tunnel progress only while downloading or starting
+  useEffect(() => {
+    if (!tunnel || (tunnel.status !== 'downloading' && tunnel.status !== 'starting')) {
+      return;
+    }
+    let active = true;
+    const timer = window.setInterval(() => {
+      fetch('/api/tunnel/status')
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: TunnelStatusResponse | null) => {
+          if (active && data && typeof data.status === 'string') {
+            setTunnel(data);
+          }
+        })
+        .catch(() => {
+          // Ignore transient poll failure
+        });
+    }, 800);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [tunnel?.status]);
 
   useEffect(() => {
     if (initialJoinCode) {
@@ -119,7 +165,7 @@ export function OnlineLobbyModal({
     }
   };
 
-  const copyText = async (text: string, mode: 'link' | 'code' | 'lan') => {
+  const copyText = async (text: string, mode: 'link' | 'code' | 'lan' | 'internet') => {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedType(mode);
@@ -141,17 +187,69 @@ export function OnlineLobbyModal({
     }
   };
 
-  const primaryLan = lanInfo?.addresses?.[0] ?? null;
-  const showLanPanel = Boolean((lanInfo?.isDesktop || isLocalHostPage) && primaryLan);
+  const handleStartTunnel = async () => {
+    setTunnelBusy(true);
+    try {
+      const res = await fetch('/api/tunnel/start', { method: 'POST' });
+      const data = (await res.json()) as TunnelStatusResponse & { error?: string };
+      if (!res.ok) {
+        setTunnel((prev) => ({
+          supported: prev?.supported ?? true,
+          canControl: prev?.canControl ?? true,
+          status: 'error',
+          url: null,
+          error: data.error || 'Không thể bật đường hầm Internet.',
+          downloadProgress: null,
+        }));
+      } else {
+        setTunnel(data);
+      }
+    } catch {
+      setTunnel((prev) => ({
+        supported: prev?.supported ?? true,
+        canControl: prev?.canControl ?? true,
+        status: 'error',
+        url: null,
+        error: 'Không kết nối được tới máy chủ nội bộ để mở tunnel.',
+        downloadProgress: null,
+      }));
+    } finally {
+      setTunnelBusy(false);
+    }
+  };
 
-  const handleCopyInvite = async (mode: 'link' | 'code' | 'lan') => {
+  const handleStopTunnel = async () => {
+    setTunnelBusy(true);
+    try {
+      const res = await fetch('/api/tunnel/stop', { method: 'POST' });
+      if (res.ok) {
+        const data = (await res.json()) as TunnelStatusResponse;
+        setTunnel(data);
+      }
+    } catch {
+      // Ignore
+    } finally {
+      setTunnelBusy(false);
+    }
+  };
+
+  const isLocalHostSession = Boolean(lanInfo?.isDesktop || isLocalHostPage);
+  const primaryLan = lanInfo?.addresses?.[0] ?? null;
+  const showLanPanel = Boolean(isLocalHostSession && primaryLan);
+  const canControlTunnel = Boolean(isLocalHostSession && (tunnel?.canControl ?? lanInfo?.canControlTunnel));
+  const publicTunnelInviteUrl =
+    room && tunnel?.status === 'running' && tunnel.url ? `${tunnel.url}/?room=${room.code}` : null;
+
+  const handleCopyInvite = async (mode: 'link' | 'code' | 'lan' | 'internet') => {
     if (!room) return;
     const text =
-      mode === 'lan' && primaryLan
-        ? `${primaryLan.url}/?room=${room.code}`
-        : mode === 'link'
-          ? `${window.location.origin}/?room=${room.code}`
-          : room.code;
+      mode === 'internet' && publicTunnelInviteUrl
+        ? publicTunnelInviteUrl
+        : mode === 'lan' && primaryLan
+          ? `${primaryLan.url}/?room=${room.code}`
+          : mode === 'link'
+            ? `${window.location.origin}/?room=${room.code}`
+            : room.code;
     await copyText(text, mode);
   };
 
@@ -349,7 +447,7 @@ export function OnlineLobbyModal({
                     onChange={(e) => setJoinCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' && joinCode.trim().length >= 4) {
-                        onJoinRoom(joinCode, playerName, showLanPanel ? lanHost : '');
+                        onJoinRoom(joinCode, playerName, isLocalHostSession ? lanHost : '');
                       }
                     }}
                     placeholder="VD: K7M2"
@@ -357,20 +455,20 @@ export function OnlineLobbyModal({
                   />
                 </div>
 
-                {showLanPanel && (
+                {isLocalHostSession && (
                   <div>
                     <label
                       htmlFor="online-lan-host"
                       className="block text-xs font-bold text-[#1F1D1B]/80 mb-1"
                     >
-                      IP máy chủ LAN của bạn bè (để trống nếu vào cùng máy)
+                      Địa chỉ máy chủ của bạn bè (IP LAN hoặc link https tunnel)
                     </label>
                     <input
                       id="online-lan-host"
                       type="text"
                       value={lanHost}
                       onChange={(e) => persistLanHost(e.target.value)}
-                      placeholder="VD: 192.168.1.15:3000"
+                      placeholder="VD: 192.168.1.15:3000 hoặc https://xxx.trycloudflare.com"
                       className="w-full border-2 border-[#1F1D1B] bg-white px-3 py-2 font-mono-num text-xs font-bold text-[#1F1D1B] placeholder:text-[#1F1D1B]/35 focus:outline-none focus:bg-[#FFFDF7]"
                     />
                   </div>
@@ -378,7 +476,7 @@ export function OnlineLobbyModal({
 
                 <button
                   type="button"
-                  onClick={() => onJoinRoom(joinCode, playerName, showLanPanel ? lanHost : '')}
+                  onClick={() => onJoinRoom(joinCode, playerName, isLocalHostSession ? lanHost : '')}
                   disabled={joinCode.trim().length < 4 || status === 'connecting'}
                   className="hard-btn hard-shadow-sm mt-1 w-full border-2 border-[#1F1D1B] bg-[#E5484D] py-2.5 font-display text-base font-extrabold text-white cursor-pointer disabled:opacity-50"
                 >
@@ -399,7 +497,15 @@ export function OnlineLobbyModal({
                 </div>
               </div>
               <div className="flex items-center gap-1.5">
-                {showLanPanel && primaryLan ? (
+                {publicTunnelInviteUrl ? (
+                  <button
+                    type="button"
+                    onClick={() => handleCopyInvite('internet')}
+                    className="hard-btn hard-shadow-sm border-2 border-[#1F1D1B] bg-[#2F9E44] px-3 py-1.5 text-xs font-extrabold text-white cursor-pointer whitespace-nowrap"
+                  >
+                    {copiedType === 'internet' ? '✓ Đã chép link Internet!' : 'Chép link Internet'}
+                  </button>
+                ) : showLanPanel && primaryLan ? (
                   <button
                     type="button"
                     onClick={() => handleCopyInvite('lan')}
@@ -426,11 +532,84 @@ export function OnlineLobbyModal({
               </div>
             </div>
 
+            {/* 1-Click Public Internet Tunnel (Desktop Host) */}
+            {canControlTunnel && isHost && (
+              <div className="border-2 border-[#1F1D1B] bg-[#EBFBEE] px-3 py-2 text-[11px] text-[#1F1D1B]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-extrabold text-[#1F1D1B]">
+                    Mở ra Internet công khai (chơi với bạn ở xa, không cần VPN)
+                  </span>
+                  {tunnel?.status === 'running' ? (
+                    <button
+                      type="button"
+                      disabled={tunnelBusy}
+                      onClick={handleStopTunnel}
+                      className="shrink-0 border-2 border-[#1F1D1B] bg-white px-2 py-0.5 text-[10px] font-extrabold text-[#C92A2A] cursor-pointer hover:bg-[#FFF5F5] disabled:opacity-50"
+                    >
+                      Tắt link
+                    </button>
+                  ) : tunnel?.status === 'downloading' || tunnel?.status === 'starting' ? (
+                    <button
+                      type="button"
+                      disabled={tunnelBusy}
+                      onClick={handleStopTunnel}
+                      className="shrink-0 border-2 border-[#1F1D1B] bg-white px-2 py-0.5 text-[10px] font-extrabold text-[#1F1D1B] cursor-pointer disabled:opacity-50"
+                    >
+                      Hủy
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={tunnelBusy}
+                      onClick={handleStartTunnel}
+                      className="hard-btn shrink-0 border-2 border-[#1F1D1B] bg-[#2F9E44] px-2.5 py-1 text-[11px] font-extrabold text-white cursor-pointer disabled:opacity-50"
+                    >
+                      Mở link Internet
+                    </button>
+                  )}
+                </div>
+
+                {tunnel?.status === 'downloading' && (
+                  <div className="mt-1.5 font-semibold text-[#1B662A]">
+                    Đang tải công cụ Cloudflare Tunnel (chỉ tải 1 lần đầu)...{' '}
+                    <span className="font-mono-num font-extrabold">
+                      {tunnel.downloadProgress !== null ? `${tunnel.downloadProgress}%` : ''}
+                    </span>
+                  </div>
+                )}
+
+                {tunnel?.status === 'starting' && (
+                  <div className="mt-1.5 font-semibold text-[#1B662A]">
+                    Đang khởi tạo link HTTPS công khai, chờ vài giây...
+                  </div>
+                )}
+
+                {publicTunnelInviteUrl && (
+                  <div className="mt-1.5 flex items-center justify-between gap-2 border border-[#1F1D1B]/30 bg-white px-2 py-1">
+                    <span className="truncate font-mono-num font-bold text-[#2F9E44]">
+                      {publicTunnelInviteUrl}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => copyText(publicTunnelInviteUrl, 'internet')}
+                      className="shrink-0 border border-[#1F1D1B] bg-[#FFF9DB] px-2 py-0.5 text-[10px] font-extrabold text-[#1F1D1B] cursor-pointer"
+                    >
+                      {copiedType === 'internet' ? '✓ Đã chép' : 'Chép'}
+                    </button>
+                  </div>
+                )}
+
+                {tunnel?.status === 'error' && tunnel.error && (
+                  <div className="mt-1.5 font-bold text-[#C92A2A]">{tunnel.error}</div>
+                )}
+              </div>
+            )}
+
             {/* Detected LAN Addresses (Desktop .exe / Local Host) */}
             {showLanPanel && lanInfo && lanInfo.addresses.length > 0 && (
               <div className="border-2 border-[#1F1D1B]/25 bg-[#F4EFE6] px-3 py-2 text-[11px] text-[#1F1D1B]/80">
                 <div className="font-bold text-[#1F1D1B] mb-1">
-                  Địa chỉ máy chủ LAN của bạn (bạn bè mở bằng trình duyệt hoặc nhập vào app):
+                  Địa chỉ máy chủ LAN (cùng Wi-Fi hoặc Radmin VPN):
                 </div>
                 <div className="flex flex-col gap-1">
                   {lanInfo.addresses.slice(0, 3).map((addr) => (

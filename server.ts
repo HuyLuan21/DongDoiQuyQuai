@@ -14,6 +14,15 @@ import {
   ServerMessage,
 } from './src/game/protocol';
 import { MAX_PLAYERS, PLAYER_PALETTE } from './src/game/types';
+import { InternetTunnelManager } from './src/server/tunnel';
+
+function isDirectLoopback(req: express.Request): boolean {
+  if (req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for']) {
+    return false;
+  }
+  const addr = req.socket.remoteAddress ?? '';
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
 
 const DEFAULT_PORT = Number(process.env.PORT || 3000);
 const DEFAULT_IS_PROD = process.env.NODE_ENV === 'production';
@@ -659,11 +668,58 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     });
   });
 
-  app.get('/api/lan-info', (_req, res) => {
+  const tunnel = new InternetTunnelManager();
+
+  app.get('/api/lan-info', (req, res) => {
+    const canControlTunnel = isDirectLoopback(req) && tunnel.isSupported();
     res.json({
       port: activePort,
       isDesktop,
+      canControlTunnel,
       addresses: getLanAddresses(activePort),
+    });
+  });
+
+  app.get('/api/tunnel/status', (req, res) => {
+    const state = tunnel.getState();
+    res.json({
+      ...state,
+      canControl: isDirectLoopback(req) && state.supported,
+    });
+  });
+
+  app.post('/api/tunnel/start', (req, res) => {
+    if (!isDirectLoopback(req)) {
+      res.status(403).json({
+        error: 'Chỉ máy chủ phòng (Host) mới được bật đường hầm Internet.',
+      });
+      return;
+    }
+    if (!tunnel.isSupported()) {
+      res.status(400).json({
+        error: 'Hệ điều hành này chưa hỗ trợ mở đường hầm tự động.',
+      });
+      return;
+    }
+    // Launch asynchronously so the UI can poll live download/start progress immediately
+    void tunnel.start(activePort);
+    res.json({
+      ...tunnel.getState(),
+      canControl: true,
+    });
+  });
+
+  app.post('/api/tunnel/stop', async (req, res) => {
+    if (!isDirectLoopback(req)) {
+      res.status(403).json({
+        error: 'Chỉ máy chủ phòng (Host) mới được tắt đường hầm Internet.',
+      });
+      return;
+    }
+    const next = await tunnel.stop();
+    res.json({
+      ...next,
+      canControl: true,
     });
   });
 
@@ -766,6 +822,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   const close = async (): Promise<void> => {
     clearInterval(simInterval);
     clearInterval(pingInterval);
+    await tunnel.stop();
     for (const client of wss.clients) {
       try {
         client.terminate();

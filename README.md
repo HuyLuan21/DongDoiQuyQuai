@@ -77,9 +77,11 @@ npm run dist:linux
    - **Cách 1 (nhanh nhất, không cần tải `.exe`):** Mở trình duyệt (Chrome/Edge/Safari trên máy tính hoặc điện thoại cùng Wi-Fi) và mở đúng link `http://192.168.1.15:3000/?room=K7M2`.
    - **Cách 2 (cũng dùng file `.exe`):** Mở app → chọn tab **Vào bằng mã phòng** → nhập mã `K7M2` và điền ô **IP máy chủ LAN** là `192.168.1.15:3000` → bấm **Vào phòng ngay**.
 
-### Chơi LAN từ xa với bạn ở nhà khác
-- Cả nhóm cùng cài **Radmin VPN**, **ZeroTier** hoặc **Tailscale** và vào chung 1 mạng ảo.
-- App tự nhận diện IP VPN (ví dụ `26.x.x.x:3000` cho Radmin VPN hoặc `100.x.x.x:3000` cho Tailscale) và hiển thị ngay trong sảnh để bạn chép gửi bạn bè.
+### Chơi qua Internet với bạn bè ở nhà khác (1 bấm ngay trong app!)
+1. Trong sảnh phòng của app `.exe` (Windows) hoặc `.deb` (Linux), bấm nút xanh lá **Mở link Internet**.
+2. Lần bấm đầu tiên, app sẽ tự tải công cụ **Cloudflare Quick Tunnel** chính chủ (miễn phí, không cần tài khoản, lưu vào `~/.dong-doi-quy-quai/bin/` để các lần sau mở trong 2 giây).
+3. Chờ vài giây app hiện link công khai dạng `https://xxxx.trycloudflare.com/?room=K7M2` → bấm **Chép link Internet** gửi cho bạn bè.
+4. Bạn bè ở bất kỳ đâu (Windows, Linux, macOS, điện thoại) chỉ cần bấm link mở trình duyệt là vào chơi chung luôn — **không cần mở port modem, không cần cài Radmin VPN**. *(Ngoài ra vẫn hỗ trợ chơi qua Radmin VPN / ZeroTier / Tailscale bằng IP `26.x.x.x:3000` nếu muốn.)*
 
 ---
 

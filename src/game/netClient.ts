@@ -86,7 +86,7 @@ export class NetClient {
         protocol = 'wss:';
       }
       raw = raw.replace(/^(https?|wss?):\/\//i, '').replace(/\/.*$/, '');
-      if (raw && !raw.includes(':')) {
+      if (raw && protocol === 'ws:' && !raw.includes(':')) {
         raw = `${raw}:3000`;
       }
       return `${protocol}//${raw}/ws`;
