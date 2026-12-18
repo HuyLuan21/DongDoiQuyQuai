@@ -17,47 +17,59 @@ Game đi cảnh phối hợp theo phong cách **Pico Park × Level Devil** với
 
 ---
 
-## 1. Cách đóng gói file `.exe` tự động bằng GitHub Actions (Khuyên dùng)
+## 1. Cách đóng gói file `.exe` (Windows) & `.deb` (Linux) tự động bằng GitHub Actions
 
-Bạn **không cần cài gì nặng trên máy** — GitHub sẽ tự build file `.exe` trên máy Windows ảo miễn phí:
+Bạn **không cần cài gì nặng trên máy** — GitHub sẽ tự build song song cả bản **Windows Portable `.exe`** và **Linux `.deb` (Ubuntu / Debian / Mint)** miễn phí:
 
 1. Đẩy mã nguồn dự án này lên kho (repository) GitHub của bạn (nhánh `main` hoặc `master`).
-2. Vào kho GitHub → chọn tab **Actions**.
-3. Chọn workflow **Build Windows EXE (Đồng Đội Quỷ Quái)** → nếu chưa tự chạy, bấm **Run workflow**.
-4. Chờ khoảng 2–3 phút cho đến khi hiện dấu tích xanh ✔.
-5. Bấm vào lần chạy vừa xong → kéo xuống mục **Artifacts** → tải **`DongDoiQuyQuai-Windows-Portable`** và giải nén để lấy file **`DongDoiQuyQuai-Windows-Portable.exe`**.
-
-> **Mẹo tạo bản phát hành (Release):** Mỗi khi bạn tạo tag phiên bản dạng `v1.0.0`, `v1.0.1` (`git tag v1.0.0 && git push origin v1.0.0`), GitHub Actions sẽ tự động tạo mục **Releases** kèm link tải `.exe` trực tiếp.
+2. Vào kho GitHub → tab **Actions** → workflow **Build Windows EXE & Linux DEB (Đồng Đội Quỷ Quái)** sẽ tự chạy (hoặc bấm **Run workflow** để chạy thủ công).
+3. Chờ khoảng 2–3 phút cho đến khi hiện dấu tích xanh ✔.
+4. Vào mục **Releases** ở cột bên phải trang chủ kho GitHub để tải trực tiếp:
+   - **Windows:** `DongDoiQuyQuai-Windows-Portable.exe` (bấm đúp chạy luôn).
+   - **Linux (Ubuntu / Debian / Mint / Pop!_OS):** `DongDoiQuyQuai-Linux-amd64.deb`, cài bằng lệnh:
+     ```bash
+     sudo apt install ./DongDoiQuyQuai-Linux-amd64.deb
+     ```
+     *(Sau khi cài, mở từ menu ứng dụng hoặc chạy `dong-doi-quy-quai` trong terminal. Nếu trên Ubuntu 24.04 gặp lỗi sandbox, chạy `dong-doi-quy-quai --no-sandbox`.)*
 
 ---
 
-## 2. Cách chạy & đóng gói thủ công trên máy Windows của bạn
+## 2. Cách chạy & đóng gói thủ công trên máy của bạn
 
 ### Yêu cầu
 - Cài **Node.js 20 hoặc 22** (tải tại [nodejs.org](https://nodejs.org)).
 
 ### Chạy để chỉnh sửa & test nhanh (Web + Server)
 ```bash
-npm install
+npm install --legacy-peer-deps
 npm run dev
 ```
 Sau đó mở trình duyệt vào `http://localhost:3000`. Sửa code xong lưu lại rồi tải lại trang (F5) để xem kết quả.
 
-### Tự đóng gói file `.exe` ngay trên máy Windows
+### Tự đóng gói trên máy Windows hoặc Linux
 ```bash
 npm install --legacy-peer-deps
 npm install --save-dev --legacy-peer-deps electron electron-builder
+# Trên Windows (ra release/DongDoiQuyQuai-Windows-Portable.exe):
 npm run dist:win
+# Trên Linux (ra release/DongDoiQuyQuai-Linux-amd64.deb):
+npm run dist:linux
 ```
-File thành phẩm sẽ nằm tại: `release/DongDoiQuyQuai-Windows-Portable.exe`.
 
 ---
 
 ## 3. Hướng dẫn tự Host chơi Mạng LAN (giống Minecraft LAN)
 
 ### Chơi cùng Wi-Fi / Mạng nội bộ
-1. **Chủ phòng (Host)** mở `DongDoiQuyQuai-Windows-Portable.exe`.
-   - *Lần đầu mở trên Windows*, nếu cửa sổ **Windows Defender Firewall** hiện lên, hãy tích cả **Private networks** và bấm **Allow access** để cho phép máy khác nối vào cổng `3000`.
+1. **Chủ phòng (Host)** mở game (`.exe` trên Windows hoặc app đã cài từ `.deb` trên Linux).
+   - **Windows Firewall** (chạy PowerShell bằng Administrator 1 lần):
+     ```powershell
+     netsh advfirewall firewall add rule name="DongDoiQuyQuai LAN 3000" dir=in action=allow protocol=TCP localport=3000
+     ```
+   - **Linux UFW Firewall** (nếu máy Linux bật tường lửa `ufw`):
+     ```bash
+     sudo ufw allow 3000/tcp
+     ```
 2. Bấm **Chơi Online / Mạng LAN** → **Tạo phòng mới** (chọn 2–10 người & màn bắt đầu).
 3. Trong sảnh phòng sẽ hiện sẵn địa chỉ dạng:
    `http://192.168.1.15:3000/?room=K7M2`

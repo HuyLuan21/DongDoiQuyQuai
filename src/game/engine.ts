@@ -1278,36 +1278,66 @@ export class GameEngine {
         }
       }
 
-      // Moving platform rider carry (using server-synced platform velocity)
-      for (let j = 0; j < this.platforms.length; j++) {
-        const plat = this.platforms[j];
-        if (!this.isPlatformSolidFor(plat, p.id)) continue;
-        if (plat.vx === 0 && plat.vy === 0) continue;
-        const horizOverlap = p.x + p.w > plat.x + 1 && p.x < plat.x + plat.w - 1;
-        const onSurf =
-          p.gravityDir === 1
-            ? Math.abs(p.y + p.h - plat.y) <= 4.0
-            : Math.abs(p.y - (plat.y + plat.h)) <= 4.0;
-        if (horizOverlap && onSurf) {
-          p.x += plat.vx * step;
-          p.y += plat.vy * step;
-          break;
-        }
+      // 1. Direct moving platform rider carry (using server-synced platform velocity)
+      const directPlat = this.findMovingPlatformBeneath(p);
+      if (directPlat) {
+        p.x += directPlat.vx * step;
+        p.y += directPlat.vy * step;
       }
 
-      // Teammate-head horizontal carry when standing on another player
-      for (let i = 0; i < this.players.length; i++) {
-        const other = this.players[i];
-        if (other.id === p.id || !other.alive || other.gravityDir !== p.gravityDir) continue;
-        const horizOverlap = p.x + p.w > other.x + 2 && p.x < other.x + other.w - 2;
-        const onTop =
-          p.gravityDir === 1
-            ? Math.abs(p.y + p.h - other.y) <= 3.5 && p.vy >= other.vy - 30
-            : Math.abs(p.y - (other.y + other.h)) <= 3.5 && p.vy <= other.vy + 30;
-        if (horizOverlap && onTop) {
-          p.x += other.vx * step;
-          break;
+      // 2. Teammate-head totem carry (walks full stack down to any moving platform underneath!)
+      let carryCurr: PlayerState = p;
+      let visitedMask = 1 << p.id;
+      for (let hops = 0; hops < this.players.length; hops++) {
+        let base: PlayerState | null = null;
+        for (let i = 0; i < this.players.length; i++) {
+          const other = this.players[i];
+          if (
+            (visitedMask & (1 << other.id)) !== 0 ||
+            !other.alive ||
+            other.gravityDir !== carryCurr.gravityDir
+          ) {
+            continue;
+          }
+          const horizOverlap =
+            carryCurr.x + carryCurr.w > other.x + 2 && carryCurr.x < other.x + other.w - 2;
+          const distY =
+            carryCurr.gravityDir === 1
+              ? Math.abs(carryCurr.y + carryCurr.h - other.y)
+              : Math.abs(carryCurr.y - (other.y + other.h));
+          const tol = hops === 0 && (p.standingOnPlayer || p.grounded) ? 7.0 : 5.0;
+          const velOk =
+            carryCurr.gravityDir === 1
+              ? carryCurr.vy >= other.vy - 40
+              : carryCurr.vy <= other.vy + 40;
+          if (horizOverlap && distY <= tol && velOk) {
+            base = other;
+            break;
+          }
         }
+        if (!base) break;
+        visitedMask |= 1 << base.id;
+
+        // Keep top player cleanly aligned on rising carrier so horizontal collision never side-ejects them
+        if (hops === 0) {
+          if (p.gravityDir === 1 && p.y + p.h > base.y && p.y + p.h - base.y <= 7.0) {
+            p.y = base.y - p.h;
+          } else if (
+            p.gravityDir === -1 &&
+            p.y < base.y + base.h &&
+            base.y + base.h - p.y <= 7.0
+          ) {
+            p.y = base.y + base.h;
+          }
+        }
+
+        p.x += base.vx * step;
+        const basePlat = this.findMovingPlatformBeneath(base);
+        if (basePlat) {
+          p.x += basePlat.vx * step;
+          p.y += basePlat.vy * step;
+        }
+        carryCurr = base;
       }
 
       // Horizontal move + world walls + gentle separation from interpolated teammates
@@ -1929,32 +1959,30 @@ export class GameEngine {
       }
     }
 
-    // 3. Apply moving platform rider carry before horizontal step
+    // 3. Apply moving platform rider carry before horizontal step (and save carry for stacked teammates!)
+    const platCarryX: number[] = new Array(n).fill(0);
+    const platCarryY: number[] = new Array(n).fill(0);
     for (let i = 0; i < n; i++) {
       const p = this.players[i];
       if (!p.alive) continue;
-      for (let j = 0; j < this.platforms.length; j++) {
-        const plat = this.platforms[j];
-        if (!this.isPlatformSolidFor(plat, p.id)) continue;
-        if (plat.vx === 0 && plat.vy === 0) continue;
-        const horizOverlap = p.x + p.w > plat.x + 1 && p.x < plat.x + plat.w - 1;
-        const onSurf =
-          p.gravityDir === 1
-            ? Math.abs(p.y + p.h - plat.y) <= 3.5
-            : Math.abs(p.y - (plat.y + plat.h)) <= 3.5;
-        if (horizOverlap && onSurf) {
-          p.x += plat.vx * dt;
-          p.y += plat.vy * dt;
-        }
+      const plat = this.findMovingPlatformBeneath(p);
+      if (plat) {
+        const dx = plat.vx * dt;
+        const dy = plat.vy * dt;
+        platCarryX[i] = dx;
+        platCarryY[i] = dy;
+        p.x += dx;
+        p.y += dy;
       }
     }
 
-    // Carry stacked players horizontally (walk chain up to N depth)
+    // Carry stacked players both horizontally & vertically (including any moving platform beneath the base!)
     for (let i = 0; i < n; i++) {
       let base = carrierOf[i];
       let hops = 0;
       while (base !== -1 && hops < n) {
-        this.players[i].x += this.players[base].vx * dt;
+        this.players[i].x += this.players[base].vx * dt + platCarryX[base];
+        this.players[i].y += platCarryY[base];
         base = carrierOf[base];
         hops++;
       }
@@ -2168,6 +2196,23 @@ export class GameEngine {
     if (plat.kind === 'gate') return plat.openProgress < 0.92;
     if (plat.kind === 'slider') return plat.y < WORLD_H;
     return true;
+  }
+
+  private findMovingPlatformBeneath(p: PlayerState): PlatformState | null {
+    for (let j = 0; j < this.platforms.length; j++) {
+      const plat = this.platforms[j];
+      if (!this.isPlatformSolidFor(plat, p.id)) continue;
+      if (plat.vx === 0 && plat.vy === 0) continue;
+      const horizOverlap = p.x + p.w > plat.x + 1 && p.x < plat.x + plat.w - 1;
+      const onSurf =
+        p.gravityDir === 1
+          ? Math.abs(p.y + p.h - plat.y) <= 5.5
+          : Math.abs(p.y - (plat.y + plat.h)) <= 5.5;
+      if (horizOverlap && onSurf) {
+        return plat;
+      }
+    }
+    return null;
   }
 
   private updatePlatformsAndButtons(dt: number): void {

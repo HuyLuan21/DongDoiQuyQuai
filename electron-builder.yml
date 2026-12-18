@@ -22,3 +22,15 @@ win:
       arch:
         - x64
   artifactName: DongDoiQuyQuai-Windows-Portable.exe
+
+linux:
+  icon: electron/icon.png
+  executableName: dong-doi-quy-quai
+  category: Game
+  maintainer: "Dong Doi Quy Quai Team <dev@dongdoiquyquai.local>"
+  synopsis: "Game Co-op Platformer 2-10 nguoi qua Web va Mang LAN"
+  target:
+    - target: deb
+      arch:
+        - x64
+  artifactName: DongDoiQuyQuai-Linux-amd64.deb
