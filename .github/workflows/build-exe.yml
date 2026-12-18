@@ -2,6 +2,11 @@ name: Build Windows EXE (Đồng Đội Quỷ Quái)
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Tên phiên bản Release (VD: v1.0.0 hoặc để mặc định latest)"
+        required: false
+        default: "latest"
   push:
     branches:
       - main
@@ -47,8 +52,14 @@ jobs:
           path: release/*.exe
           retention-days: 90
 
-      - name: Publish GitHub Release (when pushing tag v*)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag || 'latest' }}
+          name: "Đồng Đội Quỷ Quái (${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag || 'Bản mới nhất' }})"
+          body: |
+            Tải file **DongDoiQuyQuai-Windows-Portable.exe** bên dưới về bấm đúp là chơi ngay (không cần cài đặt).
+            - Hỗ trợ 2 người chung 1 bàn phím & 2–10 người Online / Mạng LAN (cổng 3000).
+            - Khóa mặc định 60 FPS (tùy chỉnh 30 / 60 / 120 / Tối đa).
           files: release/*.exe
+          make_latest: true
