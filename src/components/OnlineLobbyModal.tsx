@@ -1,8 +1,11 @@
 import { useEffect, useState } from 'react';
+import { Mic, MicOff } from 'lucide-react';
 import { CHAPTERS, LEVELS } from '../game/levels';
 import { NetConnectionStatus } from '../game/netClient';
-import { RoomInfo } from '../game/protocol';
+import { ChatMessage, RoomInfo } from '../game/protocol';
 import { MAX_PLAYERS } from '../game/types';
+import { VoiceUiState } from '../game/voiceManager';
+import { CommsHandlers, LobbyCommsSection } from './RoomCommsPanel';
 
 interface LanAddressInfo {
   label: string;
@@ -32,6 +35,9 @@ interface OnlineLobbyModalProps {
   status: NetConnectionStatus;
   error: string | null;
   initialJoinCode?: string | null;
+  chatMessages: ChatMessage[];
+  voiceState: VoiceUiState;
+  commsHandlers: CommsHandlers;
   onClearError: () => void;
   onCreateRoom: (playerName: string, maxPlayers: number, levelIndex: number) => void;
   onJoinRoom: (roomCode: string, playerName: string, serverHost?: string) => void;
@@ -67,6 +73,9 @@ export function OnlineLobbyModal({
   status,
   error,
   initialJoinCode,
+  chatMessages,
+  voiceState,
+  commsHandlers,
   onClearError,
   onCreateRoom,
   onJoinRoom,
@@ -254,6 +263,7 @@ export function OnlineLobbyModal({
   };
 
   const isHost = Boolean(room && mySlot !== null && room.players[mySlot]?.isHost);
+  const myPeerId = room && mySlot !== null ? (room.players[mySlot]?.peerId ?? null) : null;
 
   const selectedLevelDef = LEVELS[room ? room.levelIndex : startLevel] ?? LEVELS[0];
   const selectedChapter =
@@ -262,7 +272,11 @@ export function OnlineLobbyModal({
 
   return (
     <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#1F1D1B]/55 p-3 sm:p-4">
-      <div className="hard-shadow w-full max-w-lg max-h-full overflow-y-auto border-[3px] border-[#1F1D1B] bg-[#FAF7F2] p-4 sm:p-5">
+      <div
+        className={`hard-shadow w-full max-h-full overflow-y-auto border-[3px] border-[#1F1D1B] bg-[#FAF7F2] p-4 sm:p-5 ${
+          room ? 'max-w-4xl' : 'max-w-lg'
+        }`}
+      >
         {/* Header */}
         <div className="flex items-center justify-between border-b-2 border-[#1F1D1B]/12 pb-3">
           <div>
@@ -486,8 +500,9 @@ export function OnlineLobbyModal({
             )}
           </div>
         ) : (
-          /* STATE B: INSIDE ROOM LOBBY */
-          <div className="mt-3.5 flex flex-col gap-3.5">
+          /* STATE B: INSIDE ROOM LOBBY — 2-column layout (Left: Room/Roster, Right: Voice & Chat) */
+          <div className="mt-3.5 grid grid-cols-1 md:grid-cols-[1.15fr_0.85fr] gap-4 items-start">
+            <div className="flex flex-col gap-3">
             {/* Invite Share Strip */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-2 border-[#1F1D1B] bg-[#FFF9DB] px-3 py-2.5">
               <div>
@@ -656,16 +671,21 @@ export function OnlineLobbyModal({
                     );
                   }
                   const isMe = mySlot === player.slot;
+                  const isSpeaking = voiceState.speakingPeerIds.includes(player.peerId);
                   return (
                     <div
                       key={slotIdx}
-                      className={`flex items-center justify-between gap-2 border-2 border-[#1F1D1B] px-2.5 py-1.5 ${
-                        isMe ? 'bg-[#FFF4D6]' : 'bg-white'
+                      className={`flex items-center justify-between gap-1.5 border-2 px-2 py-1.5 ${
+                        isSpeaking
+                          ? 'border-[#2F9E44] bg-[#EBFBEE]'
+                          : isMe
+                            ? 'border-[#1F1D1B] bg-[#FFF4D6]'
+                            : 'border-[#1F1D1B] bg-white'
                       }`}
                     >
-                      <div className="flex items-center gap-2 min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0">
                         <span
-                          className="block h-5 w-5 shrink-0 border-2 border-[#1F1D1B]"
+                          className="block h-4 w-4 shrink-0 border-2 border-[#1F1D1B]"
                           style={{ backgroundColor: player.color }}
                           aria-hidden="true"
                         />
@@ -674,13 +694,26 @@ export function OnlineLobbyModal({
                           {isMe ? ' (Bạn)' : ''}
                         </span>
                       </div>
-                      <span className="shrink-0 font-mono-num text-[10px] font-bold text-[#1F1D1B]/65">
-                        {player.isHost
-                          ? 'Chủ phòng'
-                          : player.connected
-                            ? `P${player.slot + 1}`
-                            : 'Mất mạng'}
-                      </span>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {player.voiceJoined &&
+                          (player.voiceMuted ? (
+                            <MicOff className="h-3 w-3 text-[#C92A2A]" aria-label="Mic tắt" />
+                          ) : (
+                            <Mic
+                              className={`h-3 w-3 ${
+                                isSpeaking ? 'text-[#2F9E44]' : 'text-[#1F1D1B]/60'
+                              }`}
+                              aria-label="Đang mở mic"
+                            />
+                          ))}
+                        <span className="font-mono-num text-[10px] font-bold text-[#1F1D1B]/65">
+                          {player.isHost
+                            ? 'Host'
+                            : player.connected
+                              ? `P${player.slot + 1}`
+                              : 'Mất mạng'}
+                        </span>
+                      </div>
                     </div>
                   );
                 })}
@@ -767,9 +800,19 @@ export function OnlineLobbyModal({
             )}
 
             <div className="text-[11px] font-semibold text-[#1F1D1B]/55 text-center">
-              Khi vào game Online: dùng <strong>A D / ← →</strong> để chạy và{' '}
-              <strong>W / ↑</strong> để nhảy nhân vật của bạn.
+              Phím Online: <strong>A D / ← →</strong> chạy · <strong>W / ↑</strong> nhảy ·{' '}
+              <strong>T / Enter</strong> chat · <strong>V</strong> bật/tắt Mic
             </div>
+            </div>
+
+            {/* Right Column: Live Voice Chat & Room Text Chat */}
+            <LobbyCommsSection
+              room={room}
+              myPeerId={myPeerId}
+              messages={chatMessages}
+              voice={voiceState}
+              handlers={commsHandlers}
+            />
           </div>
         )}
       </div>

@@ -1,15 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GameHud } from './components/GameHud';
 import { PauseModal, VictoryModal } from './components/GameModals';
 import { OnlineLobbyModal } from './components/OnlineLobbyModal';
+import { CommsHandlers, InGameCommsOverlay } from './components/RoomCommsPanel';
 import { TitleOverlay } from './components/TitleOverlay';
 import { soundEngine } from './game/audio';
 import { GameEngine } from './game/engine';
 import { LEVELS } from './game/levels';
 import { NetClient, NetConnectionStatus } from './game/netClient';
-import { RoomInfo } from './game/protocol';
+import { ChatMessage, RoomInfo } from './game/protocol';
 import { renderGame } from './game/renderer';
 import { FpsLimit, HudSnapshot, WORLD_H, WORLD_W } from './game/types';
+import { VoiceManager, VoiceUiState } from './game/voiceManager';
 
 const STORAGE_FPS_LIMIT = 'ddqq_fps_limit_v1';
 
@@ -92,12 +94,29 @@ function readInviteRoomFromUrl(): string | null {
   return null;
 }
 
+const INITIAL_VOICE_STATE: VoiceUiState = {
+  supported: typeof window !== 'undefined' && typeof window.RTCPeerConnection !== 'undefined',
+  joined: false,
+  connecting: false,
+  muted: false,
+  deafened: false,
+  pttEnabled: false,
+  pttPressed: false,
+  micAvailable: false,
+  volume: 0.9,
+  error: null,
+  speakingPeerIds: [],
+  connectedPeerIds: [],
+};
+
 export default function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<GameEngine | null>(null);
   const netRef = useRef<NetClient | null>(null);
+  const voiceRef = useRef<VoiceManager | null>(null);
   const onlineKeysRef = useRef<Set<string>>(new Set());
   const lobbyOpenRef = useRef<boolean>(false);
+  const chatOpenRef = useRef<boolean>(false);
 
   const [fpsLimit, setFpsLimit] = useState<FpsLimit>(loadSavedFpsLimit);
   const fpsLimitRef = useRef<FpsLimit>(fpsLimit);
@@ -111,10 +130,24 @@ export default function App() {
   const [mySlot, setMySlot] = useState<number | null>(null);
   const [netStatus, setNetStatus] = useState<NetConnectionStatus>('disconnected');
   const [netError, setNetError] = useState<string | null>(null);
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [chatOpen, setChatOpen] = useState<boolean>(false);
+  const [unreadChatCount, setUnreadChatCount] = useState<number>(0);
+  const [voiceState, setVoiceState] = useState<VoiceUiState>(INITIAL_VOICE_STATE);
 
   useEffect(() => {
     lobbyOpenRef.current = lobbyOpen;
+    if (lobbyOpen) {
+      setUnreadChatCount(0);
+    }
   }, [lobbyOpen]);
+
+  useEffect(() => {
+    chatOpenRef.current = chatOpen;
+    if (chatOpen) {
+      setUnreadChatCount(0);
+    }
+  }, [chatOpen]);
 
   const handleChangeFpsLimit = useCallback((nextFps: FpsLimit) => {
     fpsLimitRef.current = nextFps;
@@ -148,6 +181,20 @@ export default function App() {
     });
     engineRef.current = engine;
 
+    const voice = new VoiceManager({
+      onStateChange: (nextState) => {
+        setVoiceState(nextState);
+      },
+      sendVoiceState: (joined, muted) => {
+        netRef.current?.sendVoiceState(joined, muted);
+      },
+      sendVoiceSignal: (targetPeerId, signal) => {
+        netRef.current?.sendVoiceSignal(targetPeerId, signal);
+      },
+    });
+    voiceRef.current = voice;
+    setVoiceState(voice.getState());
+
     const net = new NetClient({
       onStatusChange: (status) => {
         setNetStatus(status);
@@ -158,6 +205,12 @@ export default function App() {
         setMySlot(slot);
 
         const isHost = Boolean(room.players[slot]?.isHost);
+        const myPeerId = room.players[slot]?.peerId ?? null;
+        const activeVoicePeerIds = room.players
+          .filter((p) => p.connected && p.voiceJoined)
+          .map((p) => p.peerId);
+        voice.syncRoomPeers(myPeerId, activeVoicePeerIds);
+
         engine.setOnlineMeta({
           onlineMode: true,
           roomCode: room.code,
@@ -169,6 +222,7 @@ export default function App() {
           onlineKeysRef.current.clear();
           engine.resetOnlineNetState();
           engine.screen = 'TITLE';
+          setChatOpen(false);
           setLobbyOpen(true);
         } else {
           setLobbyOpen(false);
@@ -176,8 +230,12 @@ export default function App() {
       },
       onRoomLeft: () => {
         onlineKeysRef.current.clear();
+        voice.leave(false);
         setRoomInfo(null);
         setMySlot(null);
+        setChatMessages([]);
+        setChatOpen(false);
+        setUnreadChatCount(0);
         setLobbyOpen(false);
         engine.resetOnlineNetState();
         engine.returnToTitle();
@@ -187,6 +245,28 @@ export default function App() {
       },
       onSnapshot: (snapshot) => {
         engine.applyRemoteSnapshot(snapshot);
+      },
+      onChatHistory: (messages) => {
+        setChatMessages((prev) => {
+          const byId = new Map<string, ChatMessage>();
+          for (const m of prev) byId.set(m.id, m);
+          for (const m of messages) byId.set(m.id, m);
+          return Array.from(byId.values())
+            .sort((a, b) => a.ts - b.ts)
+            .slice(-60);
+        });
+      },
+      onChatMessage: (message) => {
+        setChatMessages((prev) => {
+          if (prev.some((m) => m.id === message.id)) return prev;
+          return [...prev, message].slice(-60);
+        });
+        if (!message.system && !lobbyOpenRef.current && !chatOpenRef.current) {
+          setUnreadChatCount((c) => Math.min(99, c + 1));
+        }
+      },
+      onVoiceSignal: (fromPeerId, signal) => {
+        void voice.handleSignal(fromPeerId, signal);
       },
     });
     netRef.current = net;
@@ -205,6 +285,14 @@ export default function App() {
       if (isEditableFocused()) return;
 
       if (lobbyOpenRef.current) {
+        if (e.code === 'KeyV' && !e.repeat && engine.onlineMode) {
+          voice.toggleMute();
+          return;
+        }
+        if (e.code === 'KeyC' && !e.repeat && engine.onlineMode) {
+          voice.setPttPressed(true);
+          return;
+        }
         if (e.code === 'Escape' && !engine.onlineMode) {
           setLobbyOpen(false);
         }
@@ -217,6 +305,28 @@ export default function App() {
 
       if (engine.onlineMode) {
         soundEngine.unlock();
+
+        if (e.code === 'KeyV' && !e.repeat) {
+          voice.toggleMute();
+          return;
+        }
+        if (e.code === 'KeyC' && !e.repeat) {
+          voice.setPttPressed(true);
+          return;
+        }
+
+        if (e.code === 'Escape' && !e.repeat && chatOpenRef.current) {
+          setChatOpen(false);
+          return;
+        }
+
+        if ((e.code === 'KeyT' || e.code === 'Enter') && !e.repeat && !engine.dying) {
+          e.preventDefault();
+          onlineKeysRef.current.clear();
+          flushOnlineInput();
+          setChatOpen(true);
+          return;
+        }
 
         if (e.code === 'KeyM' && !e.repeat) {
           engine.toggleMute();
@@ -279,6 +389,10 @@ export default function App() {
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'KeyC') {
+        voice.setPttPressed(false);
+      }
+
       if (engine.onlineMode) {
         const hadKey = onlineKeysRef.current.delete(e.code);
         if (hadKey) {
@@ -298,6 +412,7 @@ export default function App() {
     };
 
     const clearAllControls = () => {
+      voice.setPttPressed(false);
       engine.clearInput();
       if (onlineKeysRef.current.size > 0) {
         onlineKeysRef.current.clear();
@@ -367,6 +482,7 @@ export default function App() {
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', clearAllControls);
       document.removeEventListener('visibilitychange', onVisibility);
+      voice.dispose();
       net.disconnect();
     };
   }, [flushOnlineInput]);
@@ -421,10 +537,14 @@ export default function App() {
   }, []);
 
   const handleLeaveOnlineRoom = useCallback(() => {
+    voiceRef.current?.leave(true);
     netRef.current?.leaveRoom();
     onlineKeysRef.current.clear();
     setRoomInfo(null);
     setMySlot(null);
+    setChatMessages([]);
+    setChatOpen(false);
+    setUnreadChatCount(0);
     setInitialJoinCode(null);
     setLobbyOpen(false);
     engineRef.current?.resetOnlineNetState();
@@ -438,6 +558,50 @@ export default function App() {
       }
     } catch {
       // Ignore
+    }
+  }, []);
+
+  const commsHandlers = useMemo<CommsHandlers>(
+    () => ({
+      onSendChat: (text: string) => {
+        netRef.current?.sendChat(text);
+      },
+      onJoinVoice: () => {
+        soundEngine.unlock();
+        void voiceRef.current?.join();
+      },
+      onLeaveVoice: () => {
+        voiceRef.current?.leave(true);
+      },
+      onToggleMic: () => {
+        voiceRef.current?.toggleMute();
+      },
+      onToggleDeafen: () => {
+        voiceRef.current?.toggleDeafen();
+      },
+      onTogglePtt: (enabled: boolean) => {
+        voiceRef.current?.setPttEnabled(enabled);
+      },
+      onChangeVoiceVolume: (vol: number) => {
+        voiceRef.current?.setVolume(vol);
+      },
+      onClearVoiceError: () => {
+        voiceRef.current?.clearError();
+      },
+    }),
+    [],
+  );
+
+  const handleOpenInGameChat = useCallback(() => {
+    onlineKeysRef.current.clear();
+    flushOnlineInput();
+    setChatOpen(true);
+  }, [flushOnlineInput]);
+
+  const handleCloseInGameChat = useCallback(() => {
+    setChatOpen(false);
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
     }
   }, []);
 
@@ -531,6 +695,9 @@ export default function App() {
             status={netStatus}
             error={netError}
             initialJoinCode={initialJoinCode}
+            chatMessages={chatMessages}
+            voiceState={voiceState}
+            commsHandlers={commsHandlers}
             onClearError={() => setNetError(null)}
             onCreateRoom={handleCreateRoom}
             onJoinRoom={handleJoinRoom}
@@ -550,6 +717,20 @@ export default function App() {
             onRestart={handleRestart}
             onToggleMute={handleToggleMute}
             onPause={handlePause}
+          />
+        )}
+
+        {hud.onlineMode && roomInfo && !lobbyOpen && (
+          <InGameCommsOverlay
+            room={roomInfo}
+            myPeerId={mySlot !== null ? (roomInfo.players[mySlot]?.peerId ?? null) : null}
+            messages={chatMessages}
+            unreadCount={unreadChatCount}
+            chatOpen={chatOpen}
+            voice={voiceState}
+            handlers={commsHandlers}
+            onOpenChat={handleOpenInGameChat}
+            onCloseChat={handleCloseInGameChat}
           />
         )}
 

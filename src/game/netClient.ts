@@ -1,8 +1,10 @@
 import {
+  ChatMessage,
   ClientMessage,
   NetClientPlayerState,
   RoomInfo,
   ServerMessage,
+  VoiceSignalPayload,
   WorldSnapshot,
 } from './protocol';
 
@@ -14,6 +16,9 @@ export interface NetClientCallbacks {
   onRoomLeft: () => void;
   onRoomError: (message: string) => void;
   onSnapshot: (snapshot: WorldSnapshot) => void;
+  onChatHistory?: (messages: ChatMessage[]) => void;
+  onChatMessage?: (message: ChatMessage) => void;
+  onVoiceSignal?: (fromPeerId: string, signal: VoiceSignalPayload) => void;
 }
 
 const SESSION_STORAGE_KEY = 'ddqq_online_session_v1';
@@ -252,6 +257,15 @@ export class NetClient {
       case 'state:snapshot':
         this.callbacks.onSnapshot(msg.snapshot);
         break;
+      case 'chat:history':
+        this.callbacks.onChatHistory?.(msg.messages);
+        break;
+      case 'chat:message':
+        this.callbacks.onChatMessage?.(msg.message);
+        break;
+      case 'voice:signal':
+        this.callbacks.onVoiceSignal?.(msg.fromPeerId, msg.signal);
+        break;
       case 'pong':
         break;
     }
@@ -320,5 +334,19 @@ export class NetClient {
 
   public sendSelectLevel(levelIndex: number): void {
     this.sendRaw({ type: 'action:select_level', levelIndex });
+  }
+
+  public sendChat(text: string): void {
+    const cleaned = text.trim();
+    if (!cleaned) return;
+    this.sendRaw({ type: 'chat:send', text: cleaned });
+  }
+
+  public sendVoiceState(joined: boolean, muted: boolean): void {
+    this.sendRaw({ type: 'voice:state', joined, muted });
+  }
+
+  public sendVoiceSignal(targetPeerId: string, signal: VoiceSignalPayload): void {
+    this.sendRaw({ type: 'voice:signal', targetPeerId, signal });
   }
 }

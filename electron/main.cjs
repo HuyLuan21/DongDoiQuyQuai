@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, shell } = require('electron');
+const { app, BrowserWindow, dialog, session, shell } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -108,6 +108,17 @@ function createWindow(port) {
 
 app.whenReady().then(async () => {
   try {
+    session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+      if (permission === 'media' || permission === 'audioCapture' || permission === 'clipboard-sanitized-write') {
+        callback(true);
+        return;
+      }
+      callback(false);
+    });
+    session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
+      return permission === 'media' || permission === 'audioCapture';
+    });
+
     const port = await startEmbeddedServer();
     createWindow(port);
   } catch (err) {

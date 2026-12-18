@@ -220,8 +220,8 @@ export function GameHud({ hud, onRestart, onToggleMute, onPause }: GameHudProps)
       <div className="flex items-center justify-center pb-0.5 text-[11px] font-semibold text-[#FAF7F2]/85 drop-shadow-[0_1px_0_#1F1D1B]">
         {hud.onlineMode ? (
           <span>
-            Di chuyển: A D / ← → · Nhảy: W / ↑
-            {hud.allowSwap ? ' · Space: Đổi chỗ' : ''}
+            A D / ← → chạy · W / ↑ nhảy
+            {hud.allowSwap ? ' · Space đổi chỗ' : ''} · T/Enter chat · V mic
             {hud.isHost ? ' · R chơi lại' : ''} · Esc menu
           </span>
         ) : (

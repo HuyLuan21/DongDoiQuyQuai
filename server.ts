@@ -7,11 +7,13 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { GameEngine } from './src/game/engine';
 import { LEVELS } from './src/game/levels';
 import {
+  ChatMessage,
   ClientMessage,
   NetClientPlayerState,
   RoomInfo,
   RoomPlayerInfo,
   ServerMessage,
+  VoiceSignalPayload,
 } from './src/game/protocol';
 import { MAX_PLAYERS, PLAYER_PALETTE } from './src/game/types';
 import { InternetTunnelManager } from './src/server/tunnel';
@@ -103,16 +105,32 @@ interface AliveWebSocket extends WebSocket {
 
 interface RoomMember {
   sessionId: string;
+  peerId: string;
   name: string;
   ws: AliveWebSocket | null;
   connected: boolean;
   disconnectedAt: number | null;
+  voiceJoined: boolean;
+  voiceMuted: boolean;
+  chatTimestamps: number[];
 }
+
+const MAX_CHAT_HISTORY = 60;
+const MAX_CHAT_LENGTH = 200;
 
 function sanitizeName(raw: unknown, fallbackSlot: number): string {
   if (typeof raw !== 'string') return `P${fallbackSlot + 1}`;
   const cleaned = raw.trim().replace(/\s+/g, ' ').slice(0, 14);
   return cleaned.length > 0 ? cleaned : `P${fallbackSlot + 1}`;
+}
+
+function sanitizeChatText(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_CHAT_LENGTH);
 }
 
 function sendJson(ws: WebSocket | null, msg: ServerMessage): void {
@@ -134,6 +152,9 @@ class GameRoom {
   public readonly engine: GameEngine;
   public tick = 0;
   public emptySince: number | null = null;
+  public chatHistory: ChatMessage[] = [];
+  private chatSeq = 0;
+  private peerSeq = 0;
   private lastCriticalHash = '';
 
   constructor(code: string, hostSessionId: string, maxPlayers: number, levelIndex: number) {
@@ -162,11 +183,14 @@ class GameRoom {
       const spec = PLAYER_PALETTE[slot % PLAYER_PALETTE.length];
       return {
         slot,
+        peerId: m.peerId,
         name: m.name,
         color: spec.color,
         darkColor: spec.darkColor,
         connected: m.connected,
         isHost: m.sessionId === this.hostSessionId,
+        voiceJoined: m.connected && m.voiceJoined,
+        voiceMuted: m.voiceMuted,
       };
     });
     return {
@@ -184,6 +208,79 @@ class GameRoom {
       const m = this.members[i];
       sendJson(m.ws, { type, room: info, mySlot: i });
     }
+  }
+
+  public pushChatMessage(
+    senderSlot: number,
+    senderName: string,
+    senderColor: string,
+    text: string,
+    system = false,
+  ): void {
+    const message: ChatMessage = {
+      id: `${this.code}_${++this.chatSeq}`,
+      senderSlot,
+      senderName,
+      senderColor,
+      text,
+      ts: Date.now(),
+      system: system || undefined,
+    };
+    this.chatHistory.push(message);
+    if (this.chatHistory.length > MAX_CHAT_HISTORY) {
+      this.chatHistory.splice(0, this.chatHistory.length - MAX_CHAT_HISTORY);
+    }
+    for (let i = 0; i < this.members.length; i++) {
+      sendJson(this.members[i].ws, { type: 'chat:message', message });
+    }
+  }
+
+  public sendChatHistoryTo(ws: AliveWebSocket | null): void {
+    if (!ws) return;
+    sendJson(ws, { type: 'chat:history', messages: this.chatHistory });
+  }
+
+  public handlePlayerChat(slot: number, rawText: unknown): void {
+    const member = this.members[slot];
+    if (!member) return;
+    const text = sanitizeChatText(rawText);
+    if (!text) return;
+
+    const now = Date.now();
+    member.chatTimestamps = member.chatTimestamps.filter((t) => now - t < 4_000);
+    if (member.chatTimestamps.length >= 8) return;
+    member.chatTimestamps.push(now);
+
+    const spec = PLAYER_PALETTE[slot % PLAYER_PALETTE.length];
+    this.pushChatMessage(slot, member.name, spec.color, text, false);
+  }
+
+  public updateVoiceState(slot: number, joined: boolean, muted: boolean): void {
+    const member = this.members[slot];
+    if (!member) return;
+    const nextJoined = Boolean(joined);
+    const nextMuted = Boolean(muted);
+    if (member.voiceJoined === nextJoined && member.voiceMuted === nextMuted) return;
+    member.voiceJoined = nextJoined;
+    member.voiceMuted = nextMuted;
+    this.broadcastRoom('room:update');
+  }
+
+  public relayVoiceSignal(
+    fromSlot: number,
+    targetPeerId: string,
+    signal: VoiceSignalPayload,
+  ): void {
+    const sender = this.members[fromSlot];
+    if (!sender || !sender.connected) return;
+    if (typeof targetPeerId !== 'string' || !targetPeerId) return;
+    const target = this.members.find((m) => m.peerId === targetPeerId);
+    if (!target || !target.connected || !target.ws || target.sessionId === sender.sessionId) return;
+    sendJson(target.ws, {
+      type: 'voice:signal',
+      fromPeerId: sender.peerId,
+      signal,
+    });
   }
 
   public broadcastSnapshot(): void {
@@ -254,10 +351,14 @@ class GameRoom {
     const slot = this.members.length;
     const member: RoomMember = {
       sessionId,
+      peerId: `u_${++this.peerSeq}_${Math.random().toString(36).slice(2, 6)}`,
       name: sanitizeName(rawName, slot),
       ws,
       connected: true,
       disconnectedAt: null,
+      voiceJoined: false,
+      voiceMuted: false,
+      chatTimestamps: [],
     };
     this.members.push(member);
     ws.roomCode = this.code;
@@ -265,6 +366,10 @@ class GameRoom {
 
     if (this.status === 'PLAYING') {
       this.engine.syncRosterMidMatch(this.getRosterNames());
+    }
+
+    if (this.members.length > 1) {
+      this.pushChatMessage(-1, 'Hệ thống', '#2E7CF6', `${member.name} đã vào phòng.`, true);
     }
 
     return { ok: true, slot };
@@ -293,6 +398,7 @@ class GameRoom {
       this.engine.syncRosterMidMatch(this.getRosterNames());
     }
 
+    this.pushChatMessage(-1, 'Hệ thống', '#868E96', `${removed.name} đã rời phòng.`, true);
     this.broadcastRoom('room:update');
     if (this.status !== 'LOBBY') {
       this.broadcastSnapshot();
@@ -308,6 +414,7 @@ class GameRoom {
 
     member.ws = null;
     member.connected = false;
+    member.voiceJoined = false;
     member.disconnectedAt = Date.now();
     const p = this.engine.players[idx];
     if (p) {
@@ -482,6 +589,7 @@ function handleClientMessage(ws: AliveWebSocket, raw: string): void {
     }
     rooms.set(code, room);
     sendJson(ws, { type: 'room:joined', room: room.buildRoomInfo(), mySlot: res.slot });
+    room.sendChatHistoryTo(ws);
     return;
   }
 
@@ -509,6 +617,7 @@ function handleClientMessage(ws: AliveWebSocket, raw: string): void {
     }
 
     sendJson(ws, { type: 'room:joined', room: room.buildRoomInfo(), mySlot: res.slot });
+    room.sendChatHistoryTo(ws);
     room.broadcastRoom('room:update');
     if (room.status !== 'LOBBY') {
       room.broadcastSnapshot();
@@ -581,6 +690,23 @@ function handleClientMessage(ws: AliveWebSocket, raw: string): void {
       if (!isHost) return;
       if (typeof msg.levelIndex === 'number' && !Number.isNaN(msg.levelIndex)) {
         room.selectLevel(msg.levelIndex);
+      }
+      break;
+    }
+
+    case 'chat:send': {
+      room.handlePlayerChat(slot, msg.text);
+      break;
+    }
+
+    case 'voice:state': {
+      room.updateVoiceState(slot, Boolean(msg.joined), Boolean(msg.muted));
+      break;
+    }
+
+    case 'voice:signal': {
+      if (msg.signal && typeof msg.signal === 'object') {
+        room.relayVoiceSignal(slot, msg.targetPeerId, msg.signal);
       }
       break;
     }

@@ -2,11 +2,14 @@ import { ScreenMode, SwapBeam, TrollBanner } from './types';
 
 export interface RoomPlayerInfo {
   slot: number;
+  peerId: string;
   name: string;
   color: string;
   darkColor: string;
   connected: boolean;
   isHost: boolean;
+  voiceJoined: boolean;
+  voiceMuted: boolean;
 }
 
 export interface RoomInfo {
@@ -16,6 +19,20 @@ export interface RoomInfo {
   levelIndex: number;
   players: RoomPlayerInfo[];
 }
+
+export interface ChatMessage {
+  id: string;
+  senderSlot: number;
+  senderName: string;
+  senderColor: string;
+  text: string;
+  ts: number;
+  system?: boolean;
+}
+
+export type VoiceSignalPayload =
+  | { kind: 'description'; description: RTCSessionDescriptionInit }
+  | { kind: 'candidate'; candidate: RTCIceCandidateInit };
 
 export interface NetInputState {
   left: boolean;
@@ -191,6 +208,9 @@ export type ClientMessage =
   | { type: 'action:restart_key' }
   | { type: 'action:restart_level' }
   | { type: 'action:select_level'; levelIndex: number }
+  | { type: 'chat:send'; text: string }
+  | { type: 'voice:state'; joined: boolean; muted: boolean }
+  | { type: 'voice:signal'; targetPeerId: string; signal: VoiceSignalPayload }
   | { type: 'ping'; ts: number };
 
 export type ServerMessage =
@@ -199,4 +219,7 @@ export type ServerMessage =
   | { type: 'room:error'; message: string }
   | { type: 'room:left' }
   | { type: 'state:snapshot'; snapshot: WorldSnapshot }
+  | { type: 'chat:history'; messages: ChatMessage[] }
+  | { type: 'chat:message'; message: ChatMessage }
+  | { type: 'voice:signal'; fromPeerId: string; signal: VoiceSignalPayload }
   | { type: 'pong'; ts: number };

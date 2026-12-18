@@ -1,6 +1,6 @@
 {
   "name": "Đồng Đội Quỷ Quái",
   "description": "Game 2D Platformer Co-op 2 người trên cùng một bàn phím kết hợp phong cách Pico Park và Level Devil với vật lý đứng đầu đồng đội và những cú bẫy phản bội đầy bất ngờ.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
