@@ -1,0 +1,55 @@
+name: Build Windows EXE (Đồng Đội Quỷ Quái)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install project dependencies
+        run: npm install
+
+      - name: Install Electron & electron-builder (Windows CI only)
+        run: npm install --no-save electron@34.3.0 electron-builder@25.1.8
+
+      - name: Type-check TypeScript
+        run: npm run lint
+
+      - name: Build web UI & bundled LAN server
+        run: npm run build:desktop
+
+      - name: Package Windows Portable EXE
+        run: npx electron-builder --win portable --config electron-builder.yml -c.electronVersion=34.3.0
+
+      - name: Upload EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DongDoiQuyQuai-Windows-Portable
+          path: release/*.exe
+          retention-days: 90
+
+      - name: Publish GitHub Release (when pushing tag v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*.exe

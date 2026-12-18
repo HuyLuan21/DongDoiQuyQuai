@@ -1,0 +1,23 @@
+appId: com.dongdoiquyquai.game
+productName: DongDoiQuyQuai
+asar: true
+compression: normal
+
+directories:
+  output: release
+
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - electron/**/*
+  - package.json
+  - "!node_modules/**/*"
+  - "!**/*.map"
+
+win:
+  icon: electron/icon.png
+  target:
+    - target: portable
+      arch:
+        - x64
+  artifactName: DongDoiQuyQuai-Windows-Portable.exe
