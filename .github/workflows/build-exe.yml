@@ -24,13 +24,12 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
 
       - name: Install project dependencies
-        run: npm install
+        run: npm install --legacy-peer-deps
 
       - name: Install Electron & electron-builder (Windows CI only)
-        run: npm install --no-save electron@34.3.0 electron-builder@25.1.8
+        run: npm install --save-dev --legacy-peer-deps electron electron-builder
 
       - name: Type-check TypeScript
         run: npm run lint
@@ -39,7 +38,7 @@ jobs:
         run: npm run build:desktop
 
       - name: Package Windows Portable EXE
-        run: npx electron-builder --win portable --config electron-builder.yml -c.electronVersion=34.3.0
+        run: npx electron-builder --win portable --config electron-builder.yml
 
       - name: Upload EXE artifact
         uses: actions/upload-artifact@v4

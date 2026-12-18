@@ -1,6 +1,7 @@
 appId: com.dongdoiquyquai.game
 productName: DongDoiQuyQuai
 asar: true
+npmRebuild: false
 compression: normal
 
 directories:

@@ -45,8 +45,8 @@ Sau đó mở trình duyệt vào `http://localhost:3000`. Sửa code xong lưu 
 
 ### Tự đóng gói file `.exe` ngay trên máy Windows
 ```bash
-npm install
-npm install --no-save electron@34.3.0 electron-builder@25.1.8
+npm install --legacy-peer-deps
+npm install --save-dev --legacy-peer-deps electron electron-builder
 npm run dist:win
 ```
 File thành phẩm sẽ nằm tại: `release/DongDoiQuyQuai-Windows-Portable.exe`.
