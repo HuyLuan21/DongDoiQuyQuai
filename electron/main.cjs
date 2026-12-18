@@ -1,4 +1,5 @@
 const { app, BrowserWindow, dialog, shell } = require('electron');
+const fs = require('node:fs');
 const path = require('node:path');
 
 process.env.DDQQ_EMBEDDED = '1';
@@ -6,10 +7,37 @@ process.env.DDQQ_EMBEDDED = '1';
 let mainWindow = null;
 let runningServer = null;
 
+function showFatalError(title, err) {
+  const details = err && err.stack ? err.stack : String(err);
+  try {
+    dialog.showErrorBox(title, details);
+  } catch {
+    console.error(title, details);
+  }
+}
+
+process.on('uncaughtException', (err) => {
+  showFatalError('Lỗi khởi chạy Đồng Đội Quỷ Quái', err);
+});
+
+process.on('unhandledRejection', (err) => {
+  showFatalError('Lỗi xử lý Đồng Đội Quỷ Quái', err);
+});
+
 async function startEmbeddedServer() {
-  const serverModulePath = path.join(__dirname, '..', 'dist-electron', 'server.cjs');
+  const appRoot = path.join(__dirname, '..');
+  const serverModulePath = path.join(appRoot, 'dist-electron', 'server.cjs');
+  const distDir = path.join(appRoot, 'dist');
+  const indexHtml = path.join(distDir, 'index.html');
+
+  if (!fs.existsSync(serverModulePath)) {
+    throw new Error(`Thiếu file máy chủ: ${serverModulePath}`);
+  }
+  if (!fs.existsSync(indexHtml)) {
+    throw new Error(`Thiếu giao diện web: ${indexHtml}`);
+  }
+
   const { startServer } = require(serverModulePath);
-  const distDir = path.join(__dirname, '..', 'dist');
   const preferredPort = Number(process.env.PORT || 3000);
 
   runningServer = await startServer({
@@ -23,6 +51,8 @@ async function startEmbeddedServer() {
 }
 
 function createWindow(port) {
+  const iconPath = path.join(__dirname, 'icon.png');
+
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 760,
@@ -31,11 +61,10 @@ function createWindow(port) {
     title: 'Đồng Đội Quỷ Quái',
     backgroundColor: '#1F1D1B',
     autoHideMenuBar: true,
-    icon: path.join(__dirname, 'icon.png'),
+    icon: fs.existsSync(iconPath) ? iconPath : undefined,
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true,
     },
   });
 
@@ -47,6 +76,15 @@ function createWindow(port) {
       shell.openExternal(url);
     }
     return { action: 'deny' };
+  });
+
+  // Surface any page load error visibly instead of showing a blank screen
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
+    if (errorCode === -3) return; // Ignore aborted navigation
+    showFatalError(
+      'Không thể tải giao diện game',
+      `URL: ${validatedURL}\nMã lỗi: ${errorCode} (${errorDescription})`,
+    );
   });
 
   // Handy shortcuts: F11 fullscreen, F12 DevTools
@@ -73,10 +111,7 @@ app.whenReady().then(async () => {
     const port = await startEmbeddedServer();
     createWindow(port);
   } catch (err) {
-    dialog.showErrorBox(
-      'Không thể khởi động Đồng Đội Quỷ Quái',
-      `Lỗi khi mở máy chủ LAN nội bộ:\n${err && err.message ? err.message : String(err)}`,
-    );
+    showFatalError('Không thể khởi động Đồng Đội Quỷ Quái', err);
     app.quit();
   }
 

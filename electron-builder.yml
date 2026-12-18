@@ -1,6 +1,6 @@
 appId: com.dongdoiquyquai.game
 productName: DongDoiQuyQuai
-asar: true
+asar: false
 npmRebuild: false
 compression: normal
 
