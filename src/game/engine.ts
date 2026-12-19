@@ -134,11 +134,16 @@ export class GameEngine {
   private queuedLocalJump = false;
   private queuedLocalJumpRelease = false;
   private lastPosEpoch = -1;
+  private lastGlobalPosEpoch = -1;
+  private lastRemotePlayerEpochs: number[] = [];
   private pendingOutboundSfx: PlayerActionSfx | undefined = undefined;
   private immediateStateDirty = false;
   private lastOnlineDir = 0;
   private snapshotBuffer: Array<{ recvTime: number; snap: WorldSnapshot }> = [];
   private pendingSelfResync = false;
+
+  // Per-player authoritative position epochs (so 1-on-1 swaps & stale recoveries snap ONLY the affected players!)
+  private playerPosEpochs: number[] = [];
 
   // Server-side stale-client failover: if a player tabs out / unfocuses and stops sending state (>140ms),
   // the server takes over passive physics (gravity, friction, moving platforms) so they NEVER float mid-air!
@@ -417,11 +422,23 @@ export class GameEngine {
     this.queuedLocalJump = false;
     this.queuedLocalJumpRelease = false;
     this.lastPosEpoch = -1;
+    this.lastGlobalPosEpoch = -1;
+    this.lastRemotePlayerEpochs = [];
     this.pendingOutboundSfx = undefined;
     this.immediateStateDirty = false;
     this.lastOnlineDir = 0;
     this.snapshotBuffer = [];
     this.pendingSelfResync = false;
+  }
+
+  private bumpAllPosEpochs(): void {
+    this.posEpoch += 1;
+    this.playerPosEpochs = this.players.map(() => this.posEpoch);
+  }
+
+  private bumpPlayerPosEpoch(slot: number): void {
+    const prev = this.playerPosEpochs[slot] ?? this.posEpoch;
+    this.playerPosEpochs[slot] = Math.max(prev, this.posEpoch) + 1;
   }
 
   /** Force local online player to adopt the server's next authoritative position (e.g. after tab unfocus/stall) */
@@ -488,17 +505,18 @@ export class GameEngine {
     return state;
   }
 
-  /** Accept a client's authoritative player state on the headless server (guarded by posEpoch) */
+  /** Accept a client's authoritative player state on the headless server (guarded by per-player epoch) */
   public applyClientAuthPlayerState(slot: number, state: NetClientPlayerState): void {
     if (!this.headless || !this.clientAuthoritative) return;
     if (this.screen !== 'PLAYING' || this.dying) return;
-    if (state.epoch !== this.posEpoch) return;
+    const expectedEpoch = this.playerPosEpochs[slot] ?? this.posEpoch;
+    if (state.epoch !== expectedEpoch) return;
 
     const p = this.players[slot];
     if (!p || !p.alive) return;
 
     // If the server took over passive physics while this client was unfocused/frozen,
-    // reject any stale pre-freeze mid-air coordinates and force the client to snap to our simulated position!
+    // reject any stale pre-freeze mid-air coordinates and force ONLY this client to snap to our simulated position!
     if (this.serverOwnedSlots.has(slot)) {
       const drift =
         Number.isFinite(state.x) && Number.isFinite(state.y)
@@ -506,7 +524,7 @@ export class GameEngine {
           : Infinity;
       if (drift > 16) {
         if (this.time - this.lastTakeoverEpochBumpAt > 0.25) {
-          this.posEpoch += 1;
+          this.bumpPlayerPosEpoch(slot);
           this.lastTakeoverEpochBumpAt = this.time;
         }
         return;
@@ -627,7 +645,11 @@ export class GameEngine {
       if (!this.lastClientStateAt.has(i)) {
         this.lastClientStateAt.set(i, this.time);
       }
+      if (this.playerPosEpochs[i] === undefined) {
+        this.playerPosEpochs[i] = this.posEpoch;
+      }
     }
+    this.playerPosEpochs.length = this.players.length;
     for (const orb of this.gravityOrbs) {
       while (orb.cooldowns.length < this.playerCount) orb.cooldowns.push(0);
       if (orb.cooldowns.length > this.playerCount) orb.cooldowns.length = this.playerCount;
@@ -727,6 +749,8 @@ export class GameEngine {
     this.players = spawns.map((sp, i) =>
       this.createPlayer(i, sp.x, sp.y, this.playerNames[i]),
     );
+    this.playerPosEpochs = this.players.map(() => this.posEpoch);
+    this.lastRemotePlayerEpochs = [];
     this.lastClientStateAt.clear();
     this.serverOwnedSlots.clear();
     this.pendingSelfResync = false;
@@ -875,41 +899,43 @@ export class GameEngine {
     }
   }
 
-  public triggerSwap(): void {
+  public triggerSwap(callerId = 0, preferredTargetId?: number): void {
     if (this.screen !== 'PLAYING' || this.dying || this.levelClearTimer > 0) return;
     const def = this.getCurrentLevelDef();
     if (!def.allowSwap || this.swapCooldown > 0) return;
 
-    const alivePlayers = this.players.filter((p) => p.alive);
-    if (alivePlayers.length < 2) return;
+    const caller = this.players[callerId];
+    if (!caller || !caller.alive) return;
 
-    // Cyclic position rotation: P0 -> P1 -> ... -> PN-1 -> P0 (for 2P this is an exact swap!)
-    const prevPos = alivePlayers.map((p) => ({ x: p.x, y: p.y }));
-    const beams: SwapBeam[] = [];
+    let target: PlayerState | null = null;
+    if (
+      preferredTargetId !== undefined &&
+      preferredTargetId !== caller.id &&
+      this.players[preferredTargetId]?.alive
+    ) {
+      target = this.players[preferredTargetId];
+    } else {
+      target = this.getSwapTarget(caller.id);
+    }
+    if (!target || target.id === caller.id) return;
 
-    for (let i = 0; i < alivePlayers.length; i++) {
-      const p = alivePlayers[i];
-      const target = prevPos[(i + 1) % alivePlayers.length];
-      const old = prevPos[i];
+    // Exact 1-on-1 swap between the caller and their facing-direction nearest target.
+    // All other players remain 100% untouched!
+    const oldCallerX = caller.x;
+    const oldCallerY = caller.y;
+    const oldTargetX = target.x;
+    const oldTargetY = target.y;
 
-      p.x = target.x;
-      p.y = target.y;
+    caller.x = oldTargetX;
+    caller.y = oldTargetY;
+    target.x = oldCallerX;
+    target.y = oldCallerY;
 
+    for (const p of [caller, target]) {
       if (p.vy * p.gravityDir > 0) p.vy = 0;
       p.coyoteTimer = Math.max(p.coyoteTimer, 0.08);
       p.scaleX = 1.24;
       p.scaleY = 0.78;
-
-      if (i < alivePlayers.length - 1 || alivePlayers.length > 2) {
-        beams.push({
-          x1: old.x + p.w * 0.5,
-          y1: old.y + p.h * 0.5,
-          x2: target.x + p.w * 0.5,
-          y2: target.y + p.h * 0.5,
-          timer: 0.28,
-          maxTimer: 0.28,
-        });
-      }
       this.emitFx({
         type: 'fx',
         fx: 'swap_burst',
@@ -919,9 +945,19 @@ export class GameEngine {
       });
     }
 
-    this.posEpoch += 1;
+    this.bumpPlayerPosEpoch(caller.id);
+    this.bumpPlayerPosEpoch(target.id);
     this.swapCooldown = SWAP_COOLDOWN;
-    this.swapBeams = beams;
+    this.swapBeams = [
+      {
+        x1: oldCallerX + caller.w * 0.5,
+        y1: oldCallerY + caller.h * 0.5,
+        x2: oldTargetX + target.w * 0.5,
+        y2: oldTargetY + target.h * 0.5,
+        timer: 0.28,
+        maxTimer: 0.28,
+      },
+    ];
     this.emitFx({ type: 'sfx', sound: 'swap' });
     this.emitHud(true);
   }
@@ -1010,6 +1046,7 @@ export class GameEngine {
         scaleY: Math.round(p.scaleY * 100) / 100,
         alive: p.alive,
         worried: p.worried,
+        epoch: this.playerPosEpochs[p.id] ?? this.posEpoch,
       })),
       dynamicPlatforms,
       buttons: this.buttons.map((b) => ({
@@ -1052,10 +1089,13 @@ export class GameEngine {
     const countChanged = snap.players.length !== this.players.length;
     const wasDying = this.dying;
     const restarted = wasDying && !snap.dying;
-    const epochChanged = snap.posEpoch !== this.lastPosEpoch;
+    const mySnap = this.myPlayerId !== null ? snap.players[this.myPlayerId] : undefined;
+    const myServerEpoch = mySnap?.epoch ?? snap.posEpoch;
+    const globalEpochChanged = snap.posEpoch !== this.lastGlobalPosEpoch;
+    const myEpochChanged = myServerEpoch !== this.lastPosEpoch;
     const forceSnapAll =
-      epochChanged || levelChanged || countChanged || restarted || snap.dying;
-    const forceSnapSelf = forceSnapAll || this.pendingSelfResync;
+      globalEpochChanged || levelChanged || countChanged || restarted || snap.dying;
+    const forceSnapSelf = forceSnapAll || myEpochChanged || this.pendingSelfResync;
 
     if (
       levelChanged ||
@@ -1066,11 +1106,12 @@ export class GameEngine {
       this.playerNames = snap.players.map((p) => p.name);
       this.loadLevel(snap.levelIndex, levelChanged);
       this.snapshotBuffer = [];
-    } else if (epochChanged || restarted || snap.dying) {
+    } else if (globalEpochChanged || restarted || snap.dying) {
       this.snapshotBuffer = [];
     }
 
-    this.lastPosEpoch = snap.posEpoch;
+    this.lastGlobalPosEpoch = snap.posEpoch;
+    this.lastPosEpoch = myServerEpoch;
 
     const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     this.snapshotBuffer.push({ recvTime: nowMs, snap });
@@ -1182,6 +1223,13 @@ export class GameEngine {
       lp.hasPlayerOnHead = sp.hasPlayerOnHead;
 
       const isSelf = this.myPlayerId === i;
+      const spEpoch = sp.epoch ?? snap.posEpoch;
+      const remoteEpochChanged =
+        !isSelf &&
+        this.lastRemotePlayerEpochs[i] !== undefined &&
+        this.lastRemotePlayerEpochs[i] !== spEpoch;
+      this.lastRemotePlayerEpochs[i] = spEpoch;
+
       if (isSelf) {
         if (forceSnapSelf || this.snapshotBuffer.length === 1) {
           lp.x = sp.x;
@@ -1203,7 +1251,7 @@ export class GameEngine {
           this.pendingSelfResync = false;
           this.immediateStateDirty = true;
         }
-      } else if (this.snapshotBuffer.length === 1 || forceSnapAll) {
+      } else if (this.snapshotBuffer.length === 1 || forceSnapAll || remoteEpochChanged) {
         lp.x = sp.x;
         lp.y = sp.y;
         lp.vx = sp.vx;
@@ -1525,7 +1573,9 @@ export class GameEngine {
       if (!lp || !p1) continue;
 
       const jumpDist = Math.hypot(p1.x - p0.x, p1.y - p0.y);
-      if (jumpDist > 90 || !p0.alive || !p1.alive) {
+      const epochJumped =
+        p1.epoch !== undefined && p0.epoch !== undefined && p1.epoch !== p0.epoch;
+      if (epochJumped || jumpDist > 90 || !p0.alive || !p1.alive) {
         lp.x = p1.x;
         lp.y = p1.y;
       } else {
@@ -1873,6 +1923,7 @@ export class GameEngine {
         this.swapBeams[i].timer -= dt;
         if (this.swapBeams[i].timer <= 0) this.swapBeams.splice(i, 1);
       }
+      this.emitHud(false);
       return;
     }
 
@@ -2603,7 +2654,7 @@ export class GameEngine {
               target.scaleY = 1.22;
               orb.cooldowns[k] = 0.65;
             }
-            this.posEpoch += 1;
+            this.bumpAllPosEpochs();
             this.emitFx({ type: 'sfx', sound: 'gravity', dir: this.players[pIdx].gravityDir });
           } else {
             // In Client-Authoritative server mode, each client handles 'self' orbs instantaneously
@@ -3571,13 +3622,39 @@ export class GameEngine {
 
   public getSwapTarget(sourceId: number | null): PlayerState | null {
     const def = this.getCurrentLevelDef();
-    if (!def.allowSwap) return null;
-    const alivePlayers = this.players.filter((p) => p.alive);
-    if (alivePlayers.length < 2) return null;
-    const idx =
-      sourceId !== null ? alivePlayers.findIndex((p) => p.id === sourceId) : 0;
-    if (idx === -1) return null;
-    return alivePlayers[(idx + 1) % alivePlayers.length] ?? null;
+    if (!def.allowSwap || sourceId === null) return null;
+    const src = this.players[sourceId];
+    if (!src || !src.alive) return null;
+
+    const srcCx = src.x + src.w * 0.5;
+    const srcCy = src.y + src.h * 0.5;
+
+    let bestInFront: PlayerState | null = null;
+    let bestInFrontDist = Infinity;
+    let bestFallback: PlayerState | null = null;
+    let bestFallbackDist = Infinity;
+
+    for (let i = 0; i < this.players.length; i++) {
+      const other = this.players[i];
+      if (!other || other.id === src.id || !other.alive) continue;
+      const dx = other.x + other.w * 0.5 - srcCx;
+      const dy = other.y + other.h * 0.5 - srcCy;
+      const dist = Math.hypot(dx, dy);
+
+      // Prefer the nearest teammate in the direction the caller is facing (with 8px grace for directly above/below)
+      if (dx * src.facing >= -8) {
+        if (dist < bestInFrontDist) {
+          bestInFrontDist = dist;
+          bestInFront = other;
+        }
+      }
+      if (dist < bestFallbackDist) {
+        bestFallbackDist = dist;
+        bestFallback = other;
+      }
+    }
+
+    return bestInFront ?? bestFallback;
   }
 
   public getHudSnapshot(): HudSnapshot {

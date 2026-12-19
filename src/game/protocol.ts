@@ -105,6 +105,7 @@ export interface NetPlayerSnapshot {
   scaleY: number;
   alive: boolean;
   worried: boolean;
+  epoch?: number;
 }
 
 export interface NetDynamicPlatformSnapshot {
@@ -204,7 +205,7 @@ export type ClientMessage =
   | { type: 'room:start'; levelIndex?: number }
   | { type: 'room:return_lobby' }
   | { type: 'player:state'; state: NetClientPlayerState }
-  | { type: 'action:swap' }
+  | { type: 'action:swap'; targetId?: number }
   | { type: 'action:restart_key' }
   | { type: 'action:restart_level' }
   | { type: 'action:select_level'; levelIndex: number }

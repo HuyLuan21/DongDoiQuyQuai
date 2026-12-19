@@ -30,6 +30,9 @@ linux:
   category: Game
   maintainer: "Dong Doi Quy Quai Team <dev@dongdoiquyquai.local>"
   synopsis: "Game Co-op Platformer 2-10 nguoi qua Web va Mang LAN"
+  desktop:
+    entry:
+      StartupWMClass: dong-doi-quy-quai
   target:
     - target: deb
       arch:

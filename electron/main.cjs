@@ -4,6 +4,28 @@ const path = require('node:path');
 
 process.env.DDQQ_EMBEDDED = '1';
 
+// Optimize rendering on Linux (native Wayland when available, clean fallback to X11)
+if (process.platform === 'linux') {
+  const userSetOzone =
+    app.commandLine.hasSwitch('ozone-platform') ||
+    app.commandLine.hasSwitch('ozone-platform-hint');
+  if (!userSetOzone) {
+    // Auto-selects native Wayland on Wayland sessions and X11 on X11 sessions
+    // Users on legacy NVIDIA drivers can still force X11 via `--ozone-platform=x11`
+    app.commandLine.appendSwitch('ozone-platform-hint', 'auto');
+  }
+
+  const isWaylandSession =
+    Boolean(process.env.WAYLAND_DISPLAY) || process.env.XDG_SESSION_TYPE === 'wayland';
+  if (isWaylandSession && !app.commandLine.hasSwitch('enable-features')) {
+    app.commandLine.appendSwitch('enable-features', 'WaylandWindowDecorations');
+  }
+
+  app.commandLine.appendSwitch('enable-gpu-rasterization');
+  app.commandLine.appendSwitch('disable-renderer-backgrounding');
+  app.commandLine.appendSwitch('disable-background-timer-throttling');
+}
+
 let mainWindow = null;
 let runningServer = null;
 

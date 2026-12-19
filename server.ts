@@ -671,7 +671,11 @@ function handleClientMessage(ws: AliveWebSocket, raw: string): void {
     }
 
     case 'action:swap': {
-      room.engine.triggerSwap();
+      const targetId =
+        typeof msg.targetId === 'number' && Number.isInteger(msg.targetId)
+          ? msg.targetId
+          : undefined;
+      room.engine.triggerSwap(slot, targetId);
       break;
     }
 

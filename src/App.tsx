@@ -365,7 +365,12 @@ export default function App() {
         }
 
         if (e.code === 'Space' && !e.repeat) {
-          net.sendSwap();
+          const localState = engine.exportLocalPlayerState();
+          if (localState) {
+            net.sendPlayerState(localState);
+          }
+          const target = engine.getSwapTarget(engine.myPlayerId);
+          net.sendSwap(target?.id);
           return;
         }
 

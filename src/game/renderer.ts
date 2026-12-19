@@ -659,20 +659,13 @@ function drawSwapBeams(ctx: CanvasRenderingContext2D, engine: GameEngine): void 
 }
 
 function drawSwapTargetPreview(ctx: CanvasRenderingContext2D, engine: GameEngine): void {
-  const alive = engine.players.filter((p) => p.alive);
-  if (alive.length < 2) return;
-
   const isLocalTwoPlayer = !engine.onlineMode;
-  const sourceIdx = isLocalTwoPlayer
-    ? 0
-    : engine.myPlayerId !== null
-      ? alive.findIndex((p) => p.id === engine.myPlayerId)
-      : -1;
-  if (sourceIdx === -1) return;
+  const sourceId = isLocalTwoPlayer ? 0 : engine.myPlayerId;
+  if (sourceId === null) return;
 
-  const src = alive[sourceIdx];
-  const dst = alive[(sourceIdx + 1) % alive.length];
-  if (!src || !dst || src.id === dst.id) return;
+  const src = engine.players[sourceId];
+  const dst = engine.getSwapTarget(sourceId);
+  if (!src || !src.alive || !dst || !dst.alive || src.id === dst.id) return;
 
   const ready = engine.swapCooldown <= 0.01;
   const accent = ready ? '#F59F00' : '#868E96';

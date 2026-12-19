@@ -320,8 +320,8 @@ export class NetClient {
     this.sendRaw({ type: 'player:state', state });
   }
 
-  public sendSwap(): void {
-    this.sendRaw({ type: 'action:swap' });
+  public sendSwap(targetId?: number): void {
+    this.sendRaw({ type: 'action:swap', targetId });
   }
 
   public sendRestartKey(): void {
