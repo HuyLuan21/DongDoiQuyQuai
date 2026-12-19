@@ -422,26 +422,42 @@ export default function App() {
       }
     };
 
+    let rafId = 0;
+    let lastFrameTime = performance.now();
+    let lastNetSendTime = 0;
+
     const onVisibility = () => {
       if (document.hidden) {
         clearAllControls();
+      } else if (engine.onlineMode) {
+        engine.requestSelfResync();
+      }
+    };
+
+    const onWindowFocus = () => {
+      if (engine.onlineMode && performance.now() - lastFrameTime > 150) {
+        engine.requestSelfResync();
       }
     };
 
     window.addEventListener('keydown', onKeyDown, { passive: false });
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', clearAllControls);
+    window.addEventListener('focus', onWindowFocus);
     document.addEventListener('visibilitychange', onVisibility);
-
-    let rafId = 0;
-    let lastFrameTime = performance.now();
-    let lastNetSendTime = 0;
 
     const loop = (now: number) => {
       rafId = window.requestAnimationFrame(loop);
 
       const cap = fpsLimitRef.current;
       const elapsedMs = now - lastFrameTime;
+
+      // If the browser paused/throttled RAF (tab switched, window minimized, or Windows titlebar dragged),
+      // adopt the server's simulated gravity position instead of resuming from a frozen mid-air spot!
+      if (engine.onlineMode && elapsedMs > 180) {
+        clearAllControls();
+        engine.requestSelfResync();
+      }
 
       if (cap > 0) {
         const targetMs = 1000 / cap;
@@ -483,6 +499,7 @@ export default function App() {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', clearAllControls);
+      window.removeEventListener('focus', onWindowFocus);
       document.removeEventListener('visibilitychange', onVisibility);
       voice.dispose();
       net.disconnect();

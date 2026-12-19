@@ -138,6 +138,13 @@ export class GameEngine {
   private immediateStateDirty = false;
   private lastOnlineDir = 0;
   private snapshotBuffer: Array<{ recvTime: number; snap: WorldSnapshot }> = [];
+  private pendingSelfResync = false;
+
+  // Server-side stale-client failover: if a player tabs out / unfocuses and stops sending state (>140ms),
+  // the server takes over passive physics (gravity, friction, moving platforms) so they NEVER float mid-air!
+  private lastClientStateAt: Map<number, number> = new Map();
+  private serverOwnedSlots: Set<number> = new Set();
+  private lastTakeoverEpochBumpAt = -1;
 
   constructor(onHudChange: (snapshot: HudSnapshot) => void, options?: EngineOptions) {
     this.onHudChange = onHudChange;
@@ -414,6 +421,15 @@ export class GameEngine {
     this.immediateStateDirty = false;
     this.lastOnlineDir = 0;
     this.snapshotBuffer = [];
+    this.pendingSelfResync = false;
+  }
+
+  /** Force local online player to adopt the server's next authoritative position (e.g. after tab unfocus/stall) */
+  public requestSelfResync(): void {
+    if (!this.onlineMode || this.myPlayerId === null) return;
+    this.pendingSelfResync = true;
+    this.pendingOutboundSfx = undefined;
+    this.immediateStateDirty = false;
   }
 
   public setLocalOnlineInput(input: NetInputState): void {
@@ -441,6 +457,7 @@ export class GameEngine {
   /** Export the local player's authoritative state to stream to the server */
   public exportLocalPlayerState(): NetClientPlayerState | null {
     if (!this.onlineMode || this.myPlayerId === null || this.lastPosEpoch < 0) return null;
+    if (this.pendingSelfResync) return null;
     if (this.screen !== 'PLAYING' || this.dying) return null;
     const p = this.players[this.myPlayerId];
     if (!p || !p.alive) return null;
@@ -479,6 +496,24 @@ export class GameEngine {
 
     const p = this.players[slot];
     if (!p || !p.alive) return;
+
+    // If the server took over passive physics while this client was unfocused/frozen,
+    // reject any stale pre-freeze mid-air coordinates and force the client to snap to our simulated position!
+    if (this.serverOwnedSlots.has(slot)) {
+      const drift =
+        Number.isFinite(state.x) && Number.isFinite(state.y)
+          ? Math.hypot(state.x - p.x, state.y - p.y)
+          : Infinity;
+      if (drift > 16) {
+        if (this.time - this.lastTakeoverEpochBumpAt > 0.25) {
+          this.posEpoch += 1;
+          this.lastTakeoverEpochBumpAt = this.time;
+        }
+        return;
+      }
+      this.serverOwnedSlots.delete(slot);
+    }
+    this.lastClientStateAt.set(slot, this.time);
 
     if (Number.isFinite(state.x)) {
       p.x = Math.max(-80, Math.min(WORLD_W + 80, state.x));
@@ -589,6 +624,9 @@ export class GameEngine {
     }
     for (let i = 0; i < this.players.length; i++) {
       this.players[i].name = this.playerNames[i] || `P${i + 1}`;
+      if (!this.lastClientStateAt.has(i)) {
+        this.lastClientStateAt.set(i, this.time);
+      }
     }
     for (const orb of this.gravityOrbs) {
       while (orb.cooldowns.length < this.playerCount) orb.cooldowns.push(0);
@@ -689,6 +727,12 @@ export class GameEngine {
     this.players = spawns.map((sp, i) =>
       this.createPlayer(i, sp.x, sp.y, this.playerNames[i]),
     );
+    this.lastClientStateAt.clear();
+    this.serverOwnedSlots.clear();
+    this.pendingSelfResync = false;
+    for (let i = 0; i < this.players.length; i++) {
+      this.lastClientStateAt.set(i, this.time);
+    }
 
     this.platforms = def.platforms.map((p) => ({
       ...p,
@@ -1009,8 +1053,9 @@ export class GameEngine {
     const wasDying = this.dying;
     const restarted = wasDying && !snap.dying;
     const epochChanged = snap.posEpoch !== this.lastPosEpoch;
-    const forceSnapSelf =
+    const forceSnapAll =
       epochChanged || levelChanged || countChanged || restarted || snap.dying;
+    const forceSnapSelf = forceSnapAll || this.pendingSelfResync;
 
     if (
       levelChanged ||
@@ -1155,9 +1200,10 @@ export class GameEngine {
           lp.scaleY = sp.scaleY;
           lp.worried = sp.worried;
           this.pendingOutboundSfx = undefined;
+          this.pendingSelfResync = false;
           this.immediateStateDirty = true;
         }
-      } else if (this.snapshotBuffer.length === 1 || forceSnapSelf) {
+      } else if (this.snapshotBuffer.length === 1 || forceSnapAll) {
         lp.x = sp.x;
         lp.y = sp.y;
         lp.vx = sp.vx;
@@ -2014,13 +2060,41 @@ export class GameEngine {
     const prePlatPos = new Map<number, { x: number; y: number }>();
     const carrierOf: number[] = new Array(n).fill(-1);
 
-    if (!this.headless || !this.clientAuthoritative) {
-      for (let j = 0; j < this.platforms.length; j++) {
-        const plat = this.platforms[j];
-        if (plat.kind === 'mover' || plat.kind === 'slider' || plat.kind === 'gate') {
-          prePlatPos.set(j, { x: plat.x, y: plat.y });
+    for (let j = 0; j < this.platforms.length; j++) {
+      const plat = this.platforms[j];
+      if (plat.kind === 'mover' || plat.kind === 'slider' || plat.kind === 'gate') {
+        prePlatPos.set(j, { x: plat.x, y: plat.y });
+      }
+    }
+
+    const isClientAuthServer = this.headless && this.clientAuthoritative;
+    const STALE_CLIENT_TIMEOUT_SEC = 0.14;
+    const staleSlots: boolean[] = new Array(n).fill(false);
+
+    if (isClientAuthServer) {
+      for (let i = 0; i < n; i++) {
+        const a = this.players[i];
+        if (!a.alive) continue;
+        const lastAt = this.lastClientStateAt.get(i) ?? this.time;
+        if (this.time - lastAt > STALE_CLIENT_TIMEOUT_SEC) {
+          staleSlots[i] = true;
+          this.serverOwnedSlots.add(i);
+          for (const j of prePlatPos.keys()) {
+            const plat = this.platforms[j];
+            if (!this.isPlatformSolidFor(plat, a.id)) continue;
+            const horiz = a.x + a.w > plat.x + 1 && a.x < plat.x + plat.w - 1;
+            const distY =
+              a.gravityDir === 1
+                ? Math.abs(a.y + a.h - plat.y)
+                : Math.abs(a.y - (plat.y + plat.h));
+            if (horiz && distY <= 5.5 && (a.gravityDir === 1 ? a.vy >= -30 : a.vy <= 30)) {
+              prePlatIdx[i] = j;
+              break;
+            }
+          }
         }
       }
+    } else {
       for (let i = 0; i < n; i++) {
         const a = this.players[i];
         if (!a.alive) continue;
@@ -2058,9 +2132,102 @@ export class GameEngine {
     // 1. Update dynamic platforms & buttons
     this.updatePlatformsAndButtons(dt);
 
-    // Client-Authoritative server mode: clients own their own player movement;
-    // server authoritatively simulates buttons, platforms, crumbles, 'both' gravity orbs, spikes, key, door & hazards!
-    if (this.headless && this.clientAuthoritative) {
+    // Client-Authoritative server mode: active clients own their own player movement;
+    // any unfocused/stale client (>140ms without update) falls back to passive server physics
+    // so tabbed-out players NEVER freeze floating mid-air!
+    if (isClientAuthServer) {
+      for (let i = 0; i < n; i++) {
+        if (!staleSlots[i]) continue;
+        const p = this.players[i];
+        if (!p.alive) continue;
+
+        // Carry on moving platform if standing on one
+        const pj = prePlatIdx[i];
+        if (pj !== -1) {
+          const plat = this.platforms[pj];
+          const prev = prePlatPos.get(pj);
+          if (plat && prev && this.isPlatformSolidFor(plat, p.id)) {
+            const dx = plat.x - prev.x;
+            const dy = plat.y - prev.y;
+            p.y += dy;
+            if (Math.abs(dy) > 0.0001) {
+              for (let j = 0; j < this.platforms.length; j++) {
+                if (j === pj) continue;
+                const wall = this.platforms[j];
+                if (!this.isPlatformSolidFor(wall, p.id) || !rectsOverlap(p, wall)) continue;
+                p.y = dy < 0 ? wall.y + wall.h : wall.y - p.h;
+              }
+            }
+            if (Math.abs(dx) > 0.0001) {
+              p.x += dx;
+              this.resolveHorizontalWorld(p);
+            }
+          }
+        }
+
+        // Passive horizontal friction toward 0 + wind
+        const decel = p.grounded ? (p.onIce ? DECEL_ICE : DECEL_GROUND) : DECEL_AIR;
+        p.vx = moveTowards(p.vx, 0, decel * dt);
+        if (this.currentWind !== 0) {
+          const windMult = p.grounded ? (p.onIce ? 0.85 : 0.25) : 1.0;
+          p.vx = Math.max(-340, Math.min(340, p.vx + this.currentWind * windMult * dt));
+        }
+        p.x += p.vx * dt;
+        this.resolveHorizontalWorld(p);
+
+        // Passive gravity + world floors/ceilings/bounce pads
+        const prevBottom = p.y + p.h;
+        const prevTop = p.y;
+        const wasGrounded = p.grounded;
+        p.vy = Math.max(
+          -MAX_FALL_SPEED,
+          Math.min(MAX_FALL_SPEED, p.vy + GRAVITY * p.gravityDir * dt),
+        );
+        p.y += p.vy * dt;
+        p.grounded = false;
+        p.onIce = false;
+        p.standingOnPlayer = false;
+        this.resolveVerticalWorld(p, wasGrounded);
+
+        // Allow falling unfocused player to land cleanly on teammates' heads (never clip inside)
+        for (let j = 0; j < n; j++) {
+          if (j === i) continue;
+          const other = this.players[j];
+          if (!other.alive || other.gravityDir !== p.gravityDir) continue;
+          const horizOverlap = Math.min(p.x + p.w, other.x + other.w) - Math.max(p.x, other.x);
+          if (horizOverlap <= 4 || !rectsOverlap(p, other)) continue;
+          if (p.gravityDir === 1 && prevBottom <= other.y + 14 && p.vy >= other.vy - 40) {
+            p.y = other.y - p.h;
+            p.vy = Math.min(0, other.vy);
+            p.grounded = true;
+            p.standingOnPlayer = true;
+          } else if (p.gravityDir === -1 && prevTop >= other.y + other.h - 14 && p.vy <= other.vy + 40) {
+            p.y = other.y + other.h;
+            p.vy = Math.max(0, other.vy);
+            p.grounded = true;
+            p.standingOnPlayer = true;
+          }
+        }
+
+        // Respect tether rope if active
+        if (def.ropeLength && def.ropeLength > 0) {
+          const neighbors = [this.players[i - 1], this.players[i + 1]];
+          for (const nb of neighbors) {
+            if (!nb || !nb.alive) continue;
+            const dx = p.x + p.w * 0.5 - (nb.x + nb.w * 0.5);
+            const dy = p.y + p.h * 0.5 - (nb.y + nb.h * 0.5);
+            const dist = Math.hypot(dx, dy);
+            if (dist > def.ropeLength && dist > 0.001) {
+              const scale = def.ropeLength / dist;
+              p.x = nb.x + nb.w * 0.5 + dx * scale - p.w * 0.5;
+              p.y = nb.y + nb.h * 0.5 + dy * scale - p.h * 0.5;
+              this.resolveHorizontalWorld(p);
+              this.resolveVerticalWorld(p, p.grounded, true);
+            }
+          }
+        }
+      }
+
       // Compute head-stacking flag so squished (> <) eyes animate cleanly on teammates
       for (let i = 0; i < n; i++) {
         this.players[i].hasPlayerOnHead = false;
